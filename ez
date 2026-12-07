@@ -1886,10 +1886,3 @@ task.spawn(function()
 end)
 
 Notify("info", loadedFromDisk and "Loaded saved settings!" or "NA CHEAT Hub loaded!", 4)
-```[cite: 3]
-
-### Cách kiểm tra sau khi áp dụng
-
-1. Bật **Auto Farm Level** hoặc **Kill Aura** khi đang đứng gần một NPC mục tiêu[cite: 3].
-2. Quan sát vũ khí trên tay nhân vật có luôn được giữ ở trạng thái trang bị và máu NPC giảm liên tục qua từng nhịp đánh hay không[cite: 3].
-3. Nếu vẫn có vũ khí cụ thể bị trượt nhịp, thử chỉnh **Farm Distance** về khoảng `2 - 3` studs hoặc tăng nhẹ **M1 Cooldown** (ví dụ `0.15 - 0.2`) để khớp nhịp hoạt ảnh của vũ khí đó[cite: 3].
