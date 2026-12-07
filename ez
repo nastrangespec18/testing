@@ -38,8 +38,6 @@ local DEFAULT_CONFIG = {
 	SelectedBoss = nil,
 	KillAura = false,
 	KillAuraRange = 600,
-	FarmDistance = 3,
-	FarmHeight = 1,
 	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
@@ -60,9 +58,6 @@ local DEFAULT_CONFIG = {
 	AutoChest = false,
 	ChestDelay = 0.45,
 	ChestIgnoreTime = 30,
-	-- Teleport
-	TeleSmooth = false,
-	TeleSpeed = 180,
 	-- Setting
 	AutoBuso = false,
 	AutoKen = false,
@@ -152,10 +147,9 @@ local HAKI_MARKERS = { "Buso", "HasBuso", "Haki", "Enhancement", "Armament", "Bu
 local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate, combo = 0, 0, 0, 1
-local patrolAngle, patrolTween, teleTween = 0, nil, nil
+local patrolAngle, patrolTween = 0, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
-local customTeleSpots = {}
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -168,7 +162,6 @@ local STYLES = {
 	ken = { "KEN", Color3.fromRGB(45, 212, 191) },
 	stats = { "STATS", Color3.fromRGB(244, 114, 182) },
 	chest = { "CHEST", Color3.fromRGB(234, 179, 8) },
-	tele = { "TELEPORT", Color3.fromRGB(96, 165, 250) },
 	on = { "ENABLED", Color3.fromRGB(52, 211, 153) },
 	off = { "DISABLED", Color3.fromRGB(148, 163, 184) },
 	info = { "INFO", Color3.fromRGB(148, 163, 184) },
@@ -311,148 +304,6 @@ local function GetTools()
 		end
 	end
 	return tools
-end
-
-local function StopPatrol()
-	if patrolTween then
-		patrolTween:Cancel()
-		patrolTween = nil
-	end
-end
-
-local function StopTeleport()
-	if teleTween then
-		teleTween:Cancel()
-		teleTween = nil
-	end
-end
-
--- ================= TELEPORT SYSTEM =================
-local function GetPivotPos(obj)
-	if not obj then return nil end
-	if obj:IsA("BasePart") then return obj.Position end
-	if obj:IsA("Attachment") then return obj.WorldPosition end
-	if obj:IsA("Model") then
-		local ok, cf = pcall(obj.GetPivot, obj)
-		if ok and typeof(cf) == "CFrame" then return cf.Position end
-		local primary = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
-		if primary then return primary.Position end
-	end
-	return nil
-end
-
-local function GetIslandList()
-	local list = {}
-	local seen = {}
-
-	local function addSpot(name, pos, category)
-		if typeof(pos) ~= "Vector3" then return end
-		local cleanName = tostring(name or "Unknown"):gsub("^%s+", ""):gsub("%s+$", "")
-		if cleanName == "" then return end
-		local key = string.lower(cleanName) .. "_" .. math.floor(pos.X) .. "_" .. math.floor(pos.Z)
-		if seen[key] then return end
-		seen[key] = true
-		table.insert(list, {
-			Name = cleanName,
-			Position = pos,
-			Category = category or "Map",
-		})
-	end
-
-	for _, spot in ipairs(customTeleSpots) do
-		addSpot(spot.Name, spot.Position, "Saved")
-	end
-
-	local candidateContainers = {}
-	for _, folderName in ipairs({ "Map", "Islands", "Island", "Locations", "Spawns", "SpawnLocations", "Portals", "NPCs" }) do
-		local found = workspace:FindFirstChild(folderName)
-		if found then table.insert(candidateContainers, found) end
-	end
-
-	for _, container in ipairs(candidateContainers) do
-		for _, child in ipairs(container:GetChildren()) do
-			local pos = GetPivotPos(child)
-			if pos then
-				addSpot(child.Name, pos, container.Name)
-			end
-		end
-	end
-
-	if #list == 0 then
-		local origin = workspace:FindFirstChild("_WorldOrigin")
-		local spawns = origin and origin:FindFirstChild("EnemySpawns")
-		if spawns then
-			for _, obj in ipairs(spawns:GetDescendants()) do
-				if obj:IsA("BasePart") or obj:IsA("Attachment") then
-					local pos = obj:IsA("Attachment") and obj.WorldPosition or obj.Position
-					addSpot(obj.Name, pos, "Spawn")
-				end
-			end
-		end
-	end
-
-	if #list == 0 then
-		local excluded = {
-			["Enemies"] = true,
-			["Chests"] = true,
-			["Characters"] = true,
-			["Camera"] = true,
-			["Terrain"] = true,
-		}
-		for _, child in ipairs(workspace:GetChildren()) do
-			if not excluded[child.Name] and not Players:GetPlayerFromCharacter(child) then
-				if child:IsA("Model") or child:IsA("Folder") then
-					local pos = GetPivotPos(child)
-					if pos and pos.Magnitude > 5 then
-						addSpot(child.Name, pos, "World")
-					end
-				end
-			end
-		end
-	end
-
-	table.sort(list, function(a, b)
-		if a.Category == "Saved" and b.Category ~= "Saved" then return true end
-		if a.Category ~= "Saved" and b.Category == "Saved" then return false end
-		return string.lower(a.Name) < string.lower(b.Name)
-	end)
-
-	return list
-end
-
-local function TeleportToPosition(targetPos, label)
-	local root, _, hum = GetRoot()
-	if not root or typeof(targetPos) ~= "Vector3" then
-		Notify("info", "Character not ready to teleport", 2.5)
-		return
-	end
-
-	StopPatrol()
-	StopTeleport()
-
-	local dest = targetPos + Vector3.new(0, 6, 0)
-	local dist = (root.Position - dest).Magnitude
-
-	if CONFIG.TeleSmooth and dist > 15 then
-		local duration = math.clamp(dist / math.max(CONFIG.TeleSpeed, 30), 0.15, 6)
-		Notify("tele", ("Flying to %s (%.0fm)..."):format(label or "Island", dist / 3), 2.5)
-		teleTween = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {
-			CFrame = CFrame.new(dest),
-		})
-		if hum then hum.PlatformStand = false end
-		teleTween:Play()
-		task.spawn(function()
-			teleTween.Completed:Wait()
-			if root and root.Parent then
-				root.AssemblyLinearVelocity = Vector3.zero
-			end
-			teleTween = nil
-		end)
-	else
-		root.CFrame = CFrame.new(dest)
-		root.AssemblyLinearVelocity = Vector3.zero
-		Notify("tele", ("Teleported to %s"):format(label or "Island"), 2.5)
-	end
 end
 
 -- ================= QUESTS & BOSS DATA =================
@@ -801,6 +652,13 @@ local function GetSpawnPosition(name)
 	return fallback
 end
 
+local function StopPatrol()
+	if patrolTween then
+		patrolTween:Cancel()
+		patrolTween = nil
+	end
+end
+
 local function Patrol(root, enemyName)
 	if patrolTween and patrolTween.PlaybackState == Enum.PlaybackState.Playing then return end
 	NotifyEvery("patrol", 20, "farm", "Searching for " .. enemyName .. "...", 3)
@@ -833,9 +691,7 @@ local function EngageTarget(root, target, tool)
 
 	local targetRoot = target.HumanoidRootPart
 	local hitPart = target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot
-	local distStuds = math.clamp(tonumber(CONFIG.FarmDistance) or 3, 1, 100)
-	local heightStuds = math.clamp(tonumber(CONFIG.FarmHeight) or 1, -30, 50)
-	local pos = hitPart.Position - targetRoot.CFrame.LookVector * distStuds + Vector3.new(0, heightStuds, 0)
+	local pos = hitPart.Position - targetRoot.CFrame.LookVector * 3 + Vector3.new(0, 1, 0)
 	root.CFrame = CFrame.lookAt(pos, hitPart.Position)
 	root.AssemblyLinearVelocity = Vector3.zero
 	Attack(tool, target)
@@ -1147,7 +1003,6 @@ end)
 LocalPlayer.CharacterAdded:Connect(function()
 	lastTarget = nil
 	killAuraOrigin = nil
-	StopTeleport()
 	Notify("info", "Character respawned", 2)
 end)
 
@@ -1782,29 +1637,6 @@ ModeButton.Activated:Connect(function()
 	ResetQuest()
 end)
 
-Section("Combat Distance")
-InputRow("Farm Distance (studs)", tostring(CONFIG.FarmDistance), "1 - 100", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 1 and n <= 100 then
-		CONFIG.FarmDistance = math.floor(n * 10) / 10
-		Notify("farm", "Enemy distance: " .. CONFIG.FarmDistance .. " studs", 2.5)
-	else
-		Notify("info", "Use a value between 1 and 100", 2.5)
-	end
-	box.Text = tostring(CONFIG.FarmDistance)
-end, function() return tostring(CONFIG.FarmDistance) end)
-
-InputRow("Farm Height (studs)", tostring(CONFIG.FarmHeight), "-30 - 50", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= -30 and n <= 50 then
-		CONFIG.FarmHeight = math.floor(n * 10) / 10
-		Notify("farm", "Enemy height offset: " .. CONFIG.FarmHeight .. " studs", 2.5)
-	else
-		Notify("info", "Use a value between -30 and 50", 2.5)
-	end
-	box.Text = tostring(CONFIG.FarmHeight)
-end, function() return tostring(CONFIG.FarmHeight) end)
-
 Section("Choose Weapon")
 local WEAPON_MODE_LABELS = {
 	AutoMelee = "Weapon Mode: AUTO MELEE",
@@ -1978,108 +1810,7 @@ ConfigToggle("Farm Chest (Tele All Chests)", "AutoChest", function(on)
 	end
 end)
 
--- ================= TAB 4: TELEPORT =================
-Page("Teleport")
-Section("Teleport Settings")
-ConfigToggle("Smooth Tween Teleport", "TeleSmooth")
-InputRow("Tween Speed (studs/s)", tostring(CONFIG.TeleSpeed), "30 - 1000", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 30 and n <= 1000 then
-		CONFIG.TeleSpeed = math.floor(n)
-		Notify("tele", "Teleport speed: " .. CONFIG.TeleSpeed, 2.5)
-	else
-		Notify("info", "Use a value between 30 and 1000", 2.5)
-	end
-	box.Text = tostring(CONFIG.TeleSpeed)
-end, function() return tostring(CONFIG.TeleSpeed) end)
-
-ActionButton("Stop Active Teleport", nil, function()
-	StopTeleport()
-	Notify("tele", "Teleport cancelled", 2)
-end)
-
-Section("Custom Spot")
-local customSpotName = ""
-InputRow("Spot Name", "", "Enter island/spot name", function(box)
-	customSpotName = box.Text
-end)
-ActionButton("Save Current Position", THEME.Accent, function()
-	local root = GetRoot()
-	if not root then
-		Notify("info", "Character not found", 2.5)
-		return
-	end
-	local name = customSpotName:gsub("^%s+", ""):gsub("%s+$", "")
-	if name == "" then
-		name = "Spot #" .. (#customTeleSpots + 1)
-	end
-	table.insert(customTeleSpots, { Name = name, Position = root.Position })
-	Notify("tele", "Saved spot: " .. name, 2.5)
-	if RefreshIslandList then RefreshIslandList() end
-end)
-
-Section("Islands & Locations")
-local IslandScroll = MakeListBox(155)
-local islandFilter = ""
-InputRow("Search Island", "", "Filter name...", function(box)
-	islandFilter = string.lower(box.Text or "")
-	if RefreshIslandList then RefreshIslandList() end
-end)
-
-RefreshIslandList = function()
-	for _, child in ipairs(IslandScroll:GetChildren()) do
-		if child:IsA("TextButton") then child:Destroy() end
-	end
-	local root = GetRoot()
-	local list = GetIslandList()
-	local shown = 0
-
-	for i, item in ipairs(list) do
-		local matches = islandFilter == "" or string.find(string.lower(item.Name), islandFilter, 1, true) ~= nil
-		if matches then
-			shown += 1
-			local distText = ""
-			if root then
-				local studs = (root.Position - item.Position).Magnitude
-				distText = (" [%.0fm]"):format(studs / 3)
-			end
-			local btn = Create("TextButton", IslandScroll, {
-				Size = UDim2.new(1, -4, 0, 28),
-				LayoutOrder = i,
-				BorderSizePixel = 0,
-				Font = Enum.Font.GothamMedium,
-				TextSize = 11,
-				TextXAlignment = Enum.TextXAlignment.Left,
-				BackgroundColor3 = item.Category == "Saved" and Color3.fromRGB(28, 42, 62) or THEME.Card,
-				TextColor3 = item.Category == "Saved" and THEME.Accent or THEME.Text,
-				Text = ("  %s%s"):format(item.Name, distText),
-			})
-			AddCorner(btn, 5)
-			btn.Activated:Connect(function()
-				TeleportToPosition(item.Position, item.Name)
-			end)
-		end
-	end
-
-	if shown == 0 then
-		local empty = Create("TextButton", IslandScroll, {
-			Size = UDim2.new(1, -4, 0, 28),
-			LayoutOrder = 1,
-			BorderSizePixel = 0,
-			Font = Enum.Font.GothamMedium,
-			TextSize = 11,
-			BackgroundColor3 = THEME.Card,
-			TextColor3 = THEME.Muted,
-			Text = "No matching island/location found",
-			AutoButtonColor = false,
-		})
-		AddCorner(empty, 5)
-	end
-end
-
-ActionButton("Refresh Island List", nil, RefreshIslandList)
-
--- ================= TAB 5: SETTING =================
+-- ================= TAB 4: SETTING =================
 Page("Setting")
 Section("Haki Automation")
 ConfigToggle("Auto Use Enchantment", "AutoBuso")
@@ -2109,7 +1840,6 @@ end)
 SelectPage("Autofarm")
 RefreshWeaponList()
 RefreshBossList()
-RefreshIslandList()
 
 local wasOpenDragged = MakeDraggable(OpenButton, OpenButton)
 MakeDraggable(Header, Main)
@@ -2120,7 +1850,6 @@ OpenButton.Activated:Connect(function()
 	if Main.Visible then
 		RefreshWeaponList()
 		RefreshBossList()
-		RefreshIslandList()
 		if QuestScroll.Visible then RefreshQuestList() end
 	end
 end)
