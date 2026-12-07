@@ -395,11 +395,12 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= WEAPON SELECTION & RELIABLE ATTACK =================
+-- ================= WEAPON SELECTION & FIRE THE REMOTE =================
 local skillConfigCache = setmetatable({}, { __mode = "k" })
 local remoteCache = setmetatable({}, { __mode = "k" })
 local enemyIgnore = setmetatable({}, { __mode = "k" })
 local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
+local globalCombatRemotes = nil
 
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
@@ -503,35 +504,90 @@ local function EquipTool()
 	return nil
 end
 
-local function FindAttackRemote(tool)
-	if not tool then return nil end
-	if remoteCache[tool] ~= nil then
-		return remoteCache[tool] or nil
-	end
-	for _, name in ipairs({ "Remote", "M1", "Attack", "Combat", "Melee", "Swing", "Hit", "BasicAttack" }) do
-		local obj = tool:FindFirstChild(name)
-		if obj and (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")) then
-			remoteCache[tool] = obj
-			return obj
-		end
-	end
-	local config = GetToolSkillConfig(tool)
-	if config then
-		local r = config.M1Remote or config.AttackRemote or config.BasicRemote
-		if typeof(r) == "Instance" and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then
-			remoteCache[tool] = r
-			return r
-		end
-	end
-	remoteCache[tool] = false
-	return nil
+local REMOTE_NAME_HINTS = {
+	"remote", "m1", "attack", "combat", "melee", "swing", "hit", "basicattack",
+	"weaponremote", "dealdamage", "damage", "strike", "punch", "slash"
+}
+
+local function IsRemoteObject(obj)
+	return typeof(obj) == "Instance" and (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction"))
 end
 
-local function TriggerNormalClick(tool, target)
+local function GetGlobalCombatRemotes()
+	if globalCombatRemotes then return globalCombatRemotes end
+	local found = {}
+	local seen = {}
+	local function scan(parent)
+		if not parent then return end
+		for _, obj in ipairs(parent:GetDescendants()) do
+			if IsRemoteObject(obj) and not seen[obj] then
+				local lower = string.lower(obj.Name)
+				for _, hint in ipairs(REMOTE_NAME_HINTS) do
+					if string.find(lower, hint, 1, true) then
+						seen[obj] = true
+						table.insert(found, obj)
+						break
+					end
+				end
+			end
+		end
+	end
+	scan(Remotes)
+	globalCombatRemotes = found
+	return found
+end
+
+local function FindAttackRemotes(tool)
+	if not tool then return {} end
+	if remoteCache[tool] then return remoteCache[tool] end
+
+	local list = {}
+	local seen = {}
+	local function addRemote(r)
+		if IsRemoteObject(r) and not seen[r] then
+			seen[r] = true
+			table.insert(list, r)
+		end
+	end
+
+	for _, name in ipairs(REMOTE_NAME_HINTS) do
+		for _, child in ipairs(tool:GetDescendants()) do
+			if IsRemoteObject(child) and string.find(string.lower(child.Name), name, 1, true) then
+				addRemote(child)
+			end
+		end
+	end
+
+	local config = GetToolSkillConfig(tool)
+	if config then
+		for _, key in ipairs({ "M1Remote", "AttackRemote", "BasicRemote", "Remote", "HitRemote", "CombatRemote" }) do
+			addRemote(config[key])
+		end
+	end
+
+	for _, gRemote in ipairs(GetGlobalCombatRemotes()) do
+		addRemote(gRemote)
+	end
+
+	remoteCache[tool] = list
+	return list
+end
+
+local function InvokeOrFire(remote, ...)
+	if remote:IsA("RemoteEvent") then
+		pcall(remote.FireServer, remote, ...)
+	elseif remote:IsA("RemoteFunction") then
+		task.spawn(pcall, remote.InvokeServer, remote, ...)
+	end
+end
+
+local function Attack(tool, target)
 	local char = LocalPlayer.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not tool or not char or not hum or hum.Health <= 0 then return end
+	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
+	lastM1 = os.clock()
 
 	if tool.Parent ~= char and tool.Parent == LocalPlayer:FindFirstChild("Backpack") then
 		pcall(hum.EquipTool, hum, tool)
@@ -539,42 +595,27 @@ local function TriggerNormalClick(tool, target)
 	if tool.Parent ~= char then return end
 
 	tool.Enabled = true
-	pcall(tool.Activate, tool)
+	local remotes = FindAttackRemotes(tool)
 
-	local remote = FindAttackRemote(tool)
-	if remote then
-		local hitPart = target and (target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or target:FindFirstChild("HumanoidRootPart"))
-		local aimPos = hitPart and hitPart.Position or (root and (root.Position + root.CFrame.LookVector * 4) or Vector3.zero)
-		if remote:IsA("RemoteEvent") then
+	local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
+	local hitPart = target and (target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot)
+	local aimPos = hitPart and hitPart.Position or (root and (root.Position + root.CFrame.LookVector * 6) or Vector3.zero)
+	local lookDir = root and root.CFrame.LookVector or Vector3.new(0, 0, -1)
+
+	if #remotes > 0 then
+		for _, remote in ipairs(remotes) do
 			if target and hitPart then
-				pcall(remote.FireServer, remote, combo, target, hitPart, aimPos)
+				InvokeOrFire(remote, combo, target, hitPart, aimPos)
+				InvokeOrFire(remote, target, combo)
+				InvokeOrFire(remote, combo, aimPos, lookDir)
 			else
-				pcall(remote.FireServer, remote, combo)
-			end
-		elseif remote:IsA("RemoteFunction") then
-			if target and hitPart then
-				task.spawn(pcall, remote.InvokeServer, remote, combo, target, hitPart, aimPos)
-			else
-				task.spawn(pcall, remote.InvokeServer, remote, combo)
+				InvokeOrFire(remote, combo)
+				InvokeOrFire(remote, combo, aimPos, lookDir)
 			end
 		end
+	else
+		pcall(tool.Activate, tool)
 	end
-end
-
-local function Attack(tool, target)
-	local char = LocalPlayer.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not tool or not char or not hum or hum.Health <= 0 then return end
-	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
-	lastM1 = os.clock()
-
-	TriggerNormalClick(tool, target)
-	task.delay(0.03, function()
-		if tool and tool.Parent == char then
-			tool.Enabled = true
-			pcall(tool.Activate, tool)
-		end
-	end)
 
 	combo = combo % 4 + 1
 end
