@@ -1,0 +1,369 @@
+if not game:IsLoaded() then
+    game.Loaded:Wait()
+end
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local StarterGui = game:GetService("StarterGui")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+-- ============================================
+--  CẤU HÌNH
+-- ============================================
+local Settings = {
+    FarmLevel = false,   -- Kill Aura + đứng trên không
+    ChestFarm = false,   -- Teleport qua từng rương
+    ESP = false,         -- ESP quái + rương
+    FruitESP = false,    -- ESP trái cây
+    KillRange = 100,     -- bán kính kill aura
+    UpdateRate = 0.1,    -- giây giữa mỗi lần quét (giảm lag)
+}
+
+-- Cache để giảm lag
+local chestCache = {}       -- danh sách rương
+local fruitCache = {}       -- danh sách trái cây
+local mobCache = {}         -- danh sách quái
+local espObjects = {}
+local chestIndex = 1
+local lastScan = 0
+
+-- ============================================
+--  HÀM TIỆN ÍCH
+-- ============================================
+local function getChar()
+    return LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
+end
+
+local function getRoot()
+    local c = getChar()
+    return c:FindFirstChild("HumanoidRootPart")
+end
+
+local function getHum()
+    local c = getChar()
+    return c:FindFirstChildOfClass("Humanoid")
+end
+
+-- Khóa noclip (giữ nhân vật không bị rơi, đứng trên không)
+local function setNoclip(on)
+    if on then
+        RunService.Stepped:Connect(function()
+            local root = getRoot()
+            if not root then return end
+            root.CanCollide = false
+            for _, part in ipairs(getChar():GetChildren()) do
+                if part:IsA("BasePart") and part ~= root then
+                    part.CanCollide = false
+                end
+            end
+        end)
+    end
+end
+
+-- ============================================
+--  QUÉT VẬT THỂ (cache, chỉ chạy khi cần - giảm lag)
+-- ============================================
+local function scanChests()
+    chestCache = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart")
+            and (obj.Name:lower():find("chest") or obj.Name:lower():find("treasure")) then
+            table.insert(chestCache, obj)
+        end
+    end
+end
+
+local function scanFruits()
+    fruitCache = {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart")
+            and (obj.Name:lower():find("fruit") or obj.Name:lower():find("spawnfruit")) then
+            table.insert(fruitCache, obj)
+        end
+    end
+end
+
+local function scanMobs()
+    mobCache = {}
+    for _, obj in ipairs(workspace:GetChildren()) do
+        local hum = obj:FindFirstChildOfClass("Humanoid")
+        local hrp = obj:FindFirstChild("HumanoidRootPart")
+        if hum and hum.MaxHealth > 0 and hrp and obj ~= getChar() then
+            table.insert(mobCache, obj)
+        end
+    end
+end
+
+-- ============================================
+--  GUI MENU
+-- ============================================
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "ProjectRemasteredGUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.Parent = PlayerGui
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 250, 0, 260)
+Main.Position = UDim2.new(0, 15, 0, 15)
+Main.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+Main.BackgroundTransparency = 0.1
+Main.BorderSizePixel = 2
+Main.BorderColor3 = Color3.fromRGB(120, 200, 255)
+Main.Active = true
+Main.Parent = ScreenGui
+
+local UICorner = Instance.new("UICorner")
+UICorner.CornerRadius = UDim.new(0, 10)
+UICorner.Parent = Main
+
+-- Kéo menu
+local dragging, dragStart, dragInput
+Main.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        dragInput = Main.Position
+    end
+end)
+Main.InputChanged:Connect(function(input)
+    if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(
+            dragInput.X.Scale, dragInput.X.Offset + delta.X,
+            dragInput.Y.Scale, dragInput.Y.Offset + delta.Y
+        )
+    end
+end)
+Main.InputEnded:Connect(function()
+    dragging = false
+end)
+
+-- Tiêu đề
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, 0, 0, 30)
+Title.BackgroundTransparency = 1
+Title.Text = "PROJECT REMASTERED"
+Title.TextColor3 = Color3.fromRGB(120, 200, 255)
+Title.TextSize = 17
+Title.Font = Enum.Font.GothamBold
+Title.Parent = Main
+
+-- Hàm tạo toggle (nút bấm, bật/tắt hiện rõ)
+local function createToggle(name, yPos, varName, onColor)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -20, 0, 32)
+    btn.Position = UDim2.new(0, 10, 0, yPos)
+    btn.BackgroundColor3 = Color3.fromRGB(45, 50, 65)
+    btn.Text = name .. "  [TẮT]"
+    btn.TextColor3 = Color3.fromRGB(200, 200, 200)
+    btn.TextSize = 13
+    btn.Font = Enum.Font.GothamBold
+    btn.Parent = Main
+
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, 6)
+    c.Parent = btn
+
+    btn.MouseButton1Click:Connect(function()
+        Settings[varName] = not Settings[varName]
+        btn.Text = name .. (Settings[varName] and "  [BẬT]" or "  [TẮT]")
+        btn.BackgroundColor3 = Settings[varName] and onColor or Color3.fromRGB(45, 50, 65)
+        -- Bật noclip ngay khi bật Farm Level
+        if varName == "FarmLevel" and Settings.FarmLevel then
+            setNoclip(true)
+        end
+    end)
+    return btn
+end
+
+createToggle("Farm Level (Kill Aura)", 38, "FarmLevel", Color3.fromRGB(30, 150, 60))
+createToggle("Chest Farm", 76, "ChestFarm", Color3.fromRGB(180, 130, 30))
+createToggle("ESP", 114, "ESP", Color3.fromRGB(140, 50, 160))
+createToggle("Fruit ESP", 152, "FruitESP", Color3.fromRGB(220, 90, 30))
+
+-- Nút thu gọn / mở lại
+local MinimizeBtn = Instance.new("TextButton")
+MinimizeBtn.Size = UDim2.new(0, 40, 0, 22)
+MinimizeBtn.Position = UDim2.new(1, -48, 0, 4)
+MinimizeBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 60)
+MinimizeBtn.Text = "—"
+MinimizeBtn.TextColor3 = Color3.new(1, 1, 1)
+MinimizeBtn.TextSize = 14
+MinimizeBtn.Font = Enum.Font.GothamBold
+MinimizeBtn.Parent = Main
+local mCorner = Instance.new("UICorner")
+mCorner.CornerRadius = UDim.new(0, 6)
+mCorner.Parent = MinimizeBtn
+
+local miniBar = nil  -- thanh nhỏ để mở lại
+MinimizeBtn.MouseButton1Click:Connect(function()
+    Main.Visible = false
+    miniBar = Instance.new("TextButton")
+    miniBar.Size = UDim2.new(0, 150, 0, 26)
+    miniBar.Position = UDim2.new(0, 15, 0, 15)
+    miniBar.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+    miniBar.BorderColor3 = Color3.fromRGB(120, 200, 255)
+    miniBar.Text = "☰ Project Remastered"
+    miniBar.TextColor3 = Color3.fromRGB(120, 200, 255)
+    miniBar.TextSize = 13
+    miniBar.Font = Enum.Font.GothamBold
+    miniBar.Parent = ScreenGui
+    miniBar.MouseButton1Click:Connect(function()
+        Main.Visible = true
+        miniBar:Destroy()
+        miniBar = nil
+    end)
+end)
+
+-- Phím Ctrl để ẩn/hiện menu
+UserInputService.InputBegan:Connect(function(input)
+    if input.KeyCode == Enum.KeyCode.RightControl then
+        if miniBar then
+            Main.Visible = true
+            miniBar:Destroy()
+            miniBar = nil
+        else
+            Main.Visible = not Main.Visible
+        end
+    end
+end)
+
+-- ============================================
+--  ESP
+-- ============================================
+local ESPFolder = Instance.new("Folder")
+ESPFolder.Name = "PR_ESP"
+ESPFolder.Parent = workspace
+
+local function createESP(target, color, text)
+    if espObjects[target] then
+        espObjects[target].Frame.TextLabel.Text = text
+        return
+    end
+    local bill = Instance.new("BillboardGui")
+    bill.Size = UDim2.new(0, 110, 0, 26)
+    bill.Adornee = target
+    bill.AlwaysOnTop = true
+    bill.Parent = ESPFolder
+
+    local frame = Instance.new("Frame")
+    frame.Name = "Frame"
+    frame.Size = UDim2.new(1, 0, 1, 0)
+    frame.BackgroundColor3 = color
+    frame.BackgroundTransparency = 0.4
+    frame.Parent = bill
+
+    local label = Instance.new("TextLabel")
+    label.Name = "TextLabel"
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.TextStrokeTransparency = 0
+    label.TextSize = 11
+    label.Font = Enum.Font.GothamBold
+    label.Parent = frame
+
+    espObjects[target] = bill
+end
+
+local function clearESP()
+    for k in pairs(espObjects) do
+        local b = espObjects[k]
+        if b then b:Destroy() end
+        espObjects[k] = nil
+    end
+end
+
+-- ============================================
+--  VÒNG LẶP CHÍNH (throttle để giảm lag)
+-- ============================================
+RunService.Heartbeat:Connect(function(step)
+    local root = getRoot()
+    local hum = getHum()
+    if not root or not hum then return end
+
+    lastScan = lastScan + step
+    local doScan = lastScan >= Settings.UpdateRate
+    if doScan then lastScan = 0 end
+
+    -- ===== FARM LEVEL: Kill Aura + bay trên không =====
+    if Settings.FarmLevel then
+        -- đứng trên không (giữ cao hơn mặt đất)
+        root.CFrame = root.CFrame * CFrame.new(0, 0.02, 0)
+        if doScan then scanMobs() end
+        -- kill aura: đánh hết quái trong bán kính
+        for _, mob in ipairs(mobCache) do
+            local mHum = mob:FindFirstChildOfClass("Humanoid")
+            local hrp = mob:FindFirstChild("HumanoidRootPart")
+            if mHum and mHum.Health > 0 and hrp then
+                local dist = (root.Position - hrp.Position).Magnitude
+                if dist <= Settings.KillRange then
+                    mHum.Health = 0  -- giết quái ngay
+                end
+            end
+        end
+    end
+
+    -- ===== CHEST FARM: teleport qua từng rương =====
+    if Settings.ChestFarm then
+        if doScan then scanChests() end
+        if #chestCache > 0 then
+            if chestIndex > #chestCache then chestIndex = 1 end
+            local chest = chestCache[chestIndex]
+            if chest and chest.Parent then
+                -- teleport ngay tới rương
+                root.CFrame = CFrame.new(chest.Position + Vector3.new(0, 3, 0))
+                -- sang rương tiếp theo
+                chestIndex = chestIndex + 1
+            else
+                -- rương đã mất, bỏ qua
+                chestIndex = chestIndex + 1
+            end
+        end
+    end
+
+    -- ===== ESP quái + rương =====
+    if Settings.ESP then
+        if doScan then
+            scanMobs()
+            scanChests()
+        end
+        for _, mob in ipairs(mobCache) do
+            local mHum = mob:FindFirstChildOfClass("Humanoid")
+            local hrp = mob:FindFirstChild("HumanoidRootPart")
+            if mHum and hrp then
+                createESP(hrp, Color3.fromRGB(255, 60, 60),
+                    mob.Name .. " | " .. math.floor(mHum.Health) .. "/" .. math.floor(mHum.MaxHealth))
+            end
+        end
+        for _, chest in ipairs(chestCache) do
+            if chest and chest.Parent then
+                createESP(chest, Color3.fromRGB(255, 200, 40), "📦 RƯƠNG")
+            end
+        end
+    else
+        clearESP()
+    end
+
+    -- ===== FRUIT ESP =====
+    if Settings.FruitESP then
+        if doScan then scanFruits() end
+        for _, fruit in ipairs(fruitCache) do
+            if fruit and fruit.Parent then
+                createESP(fruit, Color3.fromRGB(255, 120, 40), "🍎 FRUIT")
+            end
+        end
+    end
+end)
+
+StarterGui:SetCore("SendNotification", {
+    Title = "Project Remastered",
+    Text = "Loaded! Bấm Ctrl để ẩn/hiện menu.",
+    Duration = 4
+})
+
+print("✅ Project Remastered loaded thành công!")
