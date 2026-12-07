@@ -38,6 +38,8 @@ local DEFAULT_CONFIG = {
 	SelectedBoss = nil,
 	KillAura = false,
 	KillAuraRange = 600,
+	FarmDistance = 3,
+	FarmHeight = 1,
 	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
@@ -724,7 +726,6 @@ local function InvokeOrFire(remote, ...)
 	end
 end
 
--- Fire thẳng remote đánh lên server thay vì giả lập click/activate
 local function Attack(tool, target)
 	local char = LocalPlayer.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -752,7 +753,6 @@ local function Attack(tool, target)
 			end
 		end
 	else
-		-- Fallback dự phòng nếu tool/game không expose remote theo tên quen thuộc
 		pcall(tool.Activate, tool)
 	end
 
@@ -833,7 +833,9 @@ local function EngageTarget(root, target, tool)
 
 	local targetRoot = target.HumanoidRootPart
 	local hitPart = target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot
-	local pos = hitPart.Position - targetRoot.CFrame.LookVector * 3 + Vector3.new(0, 1, 0)
+	local distStuds = math.clamp(tonumber(CONFIG.FarmDistance) or 3, 1, 100)
+	local heightStuds = math.clamp(tonumber(CONFIG.FarmHeight) or 1, -30, 50)
+	local pos = hitPart.Position - targetRoot.CFrame.LookVector * distStuds + Vector3.new(0, heightStuds, 0)
 	root.CFrame = CFrame.lookAt(pos, hitPart.Position)
 	root.AssemblyLinearVelocity = Vector3.zero
 	Attack(tool, target)
@@ -1779,6 +1781,29 @@ ModeButton.Activated:Connect(function()
 	if manual then RefreshQuestList() end
 	ResetQuest()
 end)
+
+Section("Combat Distance")
+InputRow("Farm Distance (studs)", tostring(CONFIG.FarmDistance), "1 - 100", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 1 and n <= 100 then
+		CONFIG.FarmDistance = math.floor(n * 10) / 10
+		Notify("farm", "Enemy distance: " .. CONFIG.FarmDistance .. " studs", 2.5)
+	else
+		Notify("info", "Use a value between 1 and 100", 2.5)
+	end
+	box.Text = tostring(CONFIG.FarmDistance)
+end, function() return tostring(CONFIG.FarmDistance) end)
+
+InputRow("Farm Height (studs)", tostring(CONFIG.FarmHeight), "-30 - 50", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= -30 and n <= 50 then
+		CONFIG.FarmHeight = math.floor(n * 10) / 10
+		Notify("farm", "Enemy height offset: " .. CONFIG.FarmHeight .. " studs", 2.5)
+	else
+		Notify("info", "Use a value between -30 and 50", 2.5)
+	end
+	box.Text = tostring(CONFIG.FarmHeight)
+end, function() return tostring(CONFIG.FarmHeight) end)
 
 Section("Choose Weapon")
 local WEAPON_MODE_LABELS = {
