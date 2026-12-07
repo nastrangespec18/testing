@@ -38,6 +38,8 @@ local DEFAULT_CONFIG = {
 	SelectedBoss = nil,
 	KillAura = false,
 	KillAuraRange = 600,
+	FarmDistance = 3,
+	FarmHeight = 1,
 	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
@@ -393,12 +395,11 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= WEAPON SELECTION & REMOTE ATTACK =================
+-- ================= WEAPON SELECTION & RELIABLE ATTACK =================
 local skillConfigCache = setmetatable({}, { __mode = "k" })
 local remoteCache = setmetatable({}, { __mode = "k" })
 local enemyIgnore = setmetatable({}, { __mode = "k" })
 local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
-local globalCombatRemotes = nil
 
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
@@ -470,142 +471,110 @@ end
 local function EquipTool()
 	local _, char, hum = GetRoot()
 	local backpack = LocalPlayer:FindFirstChild("Backpack")
-	if not char or not backpack then return nil end
+	if not char or not hum or not backpack then return nil end
 
+	local chosen = nil
 	if CONFIG.WeaponMode == "AutoMelee" then
-		local melee = FindMeleeTool()
-		if melee then
-			if melee.Parent == backpack then hum:EquipTool(melee) end
-			return melee
-		end
+		chosen = FindMeleeTool()
 	elseif CONFIG.WeaponMode == "AutoSword" then
-		local sword = FindSwordTool()
-		if sword then
-			if sword.Parent == backpack then hum:EquipTool(sword) end
-			return sword
+		chosen = FindSwordTool()
+	else
+		local wanted = string.lower(CONFIG.SelectedWeapon or "Combat")
+		for _, container in ipairs({ char, backpack }) do
+			for _, tool in ipairs(container:GetChildren()) do
+				if tool:IsA("Tool") and string.find(string.lower(tool.Name), wanted, 1, true) then
+					chosen = tool
+					break
+				end
+			end
+			if chosen then break end
 		end
 	end
 
-	local wanted = string.lower(CONFIG.SelectedWeapon or "Combat")
-	for _, container in ipairs({ char, backpack }) do
-		for _, tool in ipairs(container:GetChildren()) do
-			if tool:IsA("Tool") and string.find(string.lower(tool.Name), wanted, 1, true) then
-				if container == backpack then hum:EquipTool(tool) end
-				return tool
-			end
+	if chosen then
+		chosen.Enabled = true
+		if chosen.Parent == backpack then
+			pcall(hum.EquipTool, hum, chosen)
 		end
+		return chosen
 	end
 
 	NotifyEvery("notool", 15, "info", "Weapon not found (" .. tostring(CONFIG.WeaponMode) .. ")", 3)
 	return nil
 end
 
-local REMOTE_NAME_HINTS = {
-	"remote", "m1", "attack", "combat", "melee", "swing", "hit", "basicattack",
-	"weaponremote", "dealdamage", "damage", "strike", "punch", "slash"
-}
-
-local function IsRemoteObject(obj)
-	return typeof(obj) == "Instance" and (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction"))
-end
-
-local function GetGlobalCombatRemotes()
-	if globalCombatRemotes then return globalCombatRemotes end
-	local found = {}
-	local seen = {}
-	local function scan(parent)
-		if not parent then return end
-		for _, obj in ipairs(parent:GetDescendants()) do
-			if IsRemoteObject(obj) and not seen[obj] then
-				local lower = string.lower(obj.Name)
-				for _, hint in ipairs(REMOTE_NAME_HINTS) do
-					if string.find(lower, hint, 1, true) then
-						seen[obj] = true
-						table.insert(found, obj)
-						break
-					end
-				end
-			end
+local function FindAttackRemote(tool)
+	if not tool then return nil end
+	if remoteCache[tool] ~= nil then
+		return remoteCache[tool] or nil
+	end
+	for _, name in ipairs({ "Remote", "M1", "Attack", "Combat", "Melee", "Swing", "Hit", "BasicAttack" }) do
+		local obj = tool:FindFirstChild(name)
+		if obj and (obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")) then
+			remoteCache[tool] = obj
+			return obj
 		end
 	end
-	scan(Remotes)
-	globalCombatRemotes = found
-	return found
-end
-
-local function FindAttackRemotes(tool)
-	if not tool then return {} end
-	if remoteCache[tool] then return remoteCache[tool] end
-
-	local list = {}
-	local seen = {}
-	local function addRemote(r)
-		if IsRemoteObject(r) and not seen[r] then
-			seen[r] = true
-			table.insert(list, r)
-		end
-	end
-
-	for _, name in ipairs(REMOTE_NAME_HINTS) do
-		for _, child in ipairs(tool:GetDescendants()) do
-			if IsRemoteObject(child) and string.find(string.lower(child.Name), name, 1, true) then
-				addRemote(child)
-			end
-		end
-	end
-
 	local config = GetToolSkillConfig(tool)
 	if config then
-		for _, key in ipairs({ "M1Remote", "AttackRemote", "BasicRemote", "Remote", "HitRemote", "CombatRemote" }) do
-			addRemote(config[key])
+		local r = config.M1Remote or config.AttackRemote or config.BasicRemote
+		if typeof(r) == "Instance" and (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then
+			remoteCache[tool] = r
+			return r
 		end
 	end
-
-	for _, gRemote in ipairs(GetGlobalCombatRemotes()) do
-		addRemote(gRemote)
-	end
-
-	remoteCache[tool] = list
-	return list
+	remoteCache[tool] = false
+	return nil
 end
 
-local function InvokeOrFire(remote, ...)
-	if remote:IsA("RemoteEvent") then
-		pcall(remote.FireServer, remote, ...)
-	elseif remote:IsA("RemoteFunction") then
-		task.spawn(pcall, remote.InvokeServer, remote, ...)
+local function TriggerNormalClick(tool, target)
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not tool or not char or not hum or hum.Health <= 0 then return end
+
+	if tool.Parent ~= char and tool.Parent == LocalPlayer:FindFirstChild("Backpack") then
+		pcall(hum.EquipTool, hum, tool)
+	end
+	if tool.Parent ~= char then return end
+
+	tool.Enabled = true
+	pcall(tool.Activate, tool)
+
+	local remote = FindAttackRemote(tool)
+	if remote then
+		local hitPart = target and (target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or target:FindFirstChild("HumanoidRootPart"))
+		local aimPos = hitPart and hitPart.Position or (root and (root.Position + root.CFrame.LookVector * 4) or Vector3.zero)
+		if remote:IsA("RemoteEvent") then
+			if target and hitPart then
+				pcall(remote.FireServer, remote, combo, target, hitPart, aimPos)
+			else
+				pcall(remote.FireServer, remote, combo)
+			end
+		elseif remote:IsA("RemoteFunction") then
+			if target and hitPart then
+				task.spawn(pcall, remote.InvokeServer, remote, combo, target, hitPart, aimPos)
+			else
+				task.spawn(pcall, remote.InvokeServer, remote, combo)
+			end
+		end
 	end
 end
 
 local function Attack(tool, target)
 	local char = LocalPlayer.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not tool or not char or tool.Parent ~= char then return end
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not tool or not char or not hum or hum.Health <= 0 then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
 
-	tool.Enabled = true
-	local remotes = FindAttackRemotes(tool)
-
-	local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
-	local hitPart = target and (target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot)
-	local aimPos = hitPart and hitPart.Position or (root and (root.Position + root.CFrame.LookVector * 6) or Vector3.zero)
-	local lookDir = root and root.CFrame.LookVector or Vector3.new(0, 0, -1)
-
-	if #remotes > 0 then
-		for _, remote in ipairs(remotes) do
-			if target and hitPart then
-				InvokeOrFire(remote, combo, target, hitPart, aimPos)
-				InvokeOrFire(remote, target, combo)
-				InvokeOrFire(remote, combo, aimPos, lookDir)
-			else
-				InvokeOrFire(remote, combo)
-				InvokeOrFire(remote, combo, aimPos, lookDir)
-			end
+	TriggerNormalClick(tool, target)
+	task.delay(0.03, function()
+		if tool and tool.Parent == char then
+			tool.Enabled = true
+			pcall(tool.Activate, tool)
 		end
-	else
-		pcall(tool.Activate, tool)
-	end
+	end)
 
 	combo = combo % 4 + 1
 end
@@ -681,18 +650,27 @@ local function EngageTarget(root, target, tool)
 		if targetHum.Health < lastTargetHp then
 			lastTargetHp = targetHum.Health
 			lastTargetDmgTime = now
-		elseif (now - lastTargetDmgTime) >= 5 then
-			enemyIgnore[target] = now + 10
+		elseif (now - lastTargetDmgTime) >= 9 then
+			enemyIgnore[target] = now + 8
 			lastTarget = nil
 			NotifyEvery("skipmob", 5, "farm", "NPC took no damage, switching target", 2)
 			return
 		end
 	end
 
-	local targetRoot = target.HumanoidRootPart
+	local targetRoot = target:FindFirstChild("HumanoidRootPart")
+	if not targetRoot then return end
 	local hitPart = target:FindFirstChild("UpperTorso") or target:FindFirstChild("Torso") or targetRoot
-	local pos = hitPart.Position - targetRoot.CFrame.LookVector * 3 + Vector3.new(0, 1, 0)
-	root.CFrame = CFrame.lookAt(pos, hitPart.Position)
+	local distStuds = math.clamp(tonumber(CONFIG.FarmDistance) or 3, 1, 100)
+	local heightStuds = math.clamp(tonumber(CONFIG.FarmHeight) or 1, -30, 50)
+	local pos = hitPart.Position - targetRoot.CFrame.LookVector * distStuds + Vector3.new(0, heightStuds, 0)
+	local desiredCF = CFrame.lookAt(pos, hitPart.Position)
+
+	if (root.Position - pos).Magnitude > 0.35 then
+		root.CFrame = desiredCF
+	else
+		root.CFrame = CFrame.lookAt(root.Position, hitPart.Position)
+	end
 	root.AssemblyLinearVelocity = Vector3.zero
 	Attack(tool, target)
 end
@@ -1637,6 +1615,29 @@ ModeButton.Activated:Connect(function()
 	ResetQuest()
 end)
 
+Section("Combat Distance")
+InputRow("Farm Distance (studs)", tostring(CONFIG.FarmDistance), "1 - 100", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 1 and n <= 100 then
+		CONFIG.FarmDistance = math.floor(n * 10) / 10
+		Notify("farm", "Enemy distance: " .. CONFIG.FarmDistance .. " studs", 2.5)
+	else
+		Notify("info", "Use a value between 1 and 100", 2.5)
+	end
+	box.Text = tostring(CONFIG.FarmDistance)
+end, function() return tostring(CONFIG.FarmDistance) end)
+
+InputRow("Farm Height (studs)", tostring(CONFIG.FarmHeight), "-30 - 50", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= -30 and n <= 50 then
+		CONFIG.FarmHeight = math.floor(n * 10) / 10
+		Notify("farm", "Enemy height offset: " .. CONFIG.FarmHeight .. " studs", 2.5)
+	else
+		Notify("info", "Use a value between -30 and 50", 2.5)
+	end
+	box.Text = tostring(CONFIG.FarmHeight)
+end, function() return tostring(CONFIG.FarmHeight) end)
+
 Section("Choose Weapon")
 local WEAPON_MODE_LABELS = {
 	AutoMelee = "Weapon Mode: AUTO MELEE",
@@ -1885,3 +1886,10 @@ task.spawn(function()
 end)
 
 Notify("info", loadedFromDisk and "Loaded saved settings!" or "NA CHEAT Hub loaded!", 4)
+```[cite: 3]
+
+### Cách kiểm tra sau khi áp dụng
+
+1. Bật **Auto Farm Level** hoặc **Kill Aura** khi đang đứng gần một NPC mục tiêu[cite: 3].
+2. Quan sát vũ khí trên tay nhân vật có luôn được giữ ở trạng thái trang bị và máu NPC giảm liên tục qua từng nhịp đánh hay không[cite: 3].
+3. Nếu vẫn có vũ khí cụ thể bị trượt nhịp, thử chỉnh **Farm Distance** về khoảng `2 - 3` studs hoặc tăng nhẹ **M1 Cooldown** (ví dụ `0.15 - 0.2`) để khớp nhịp hoạt ảnh của vũ khí đó[cite: 3].
