@@ -45,9 +45,11 @@ local DEFAULT_CONFIG = {
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
 	HoverHeight = 7.5,
+	ExpandHitbox = false,
+	HitboxSize = 20,
 	BringRadius = 40,
-	UpdateDelay = 0.05,
-	M1Cooldown = 0.12,
+	UpdateDelay = 0.08,
+	M1Cooldown = 0.14,
 	PatrolSpeed = 0.5,
 	-- Stat
 	AutoStats = false,
@@ -156,7 +158,10 @@ local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
-local Main = nil
+local cachedAttackRemotes = {}
+local originalHitboxes = setmetatable({}, { __mode = "k" })
+local Main, OpenButton = nil, nil
+local scriptAlive = true
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -326,6 +331,53 @@ local function StopTeleport()
 		teleTween:Cancel()
 		teleTween = nil
 	end
+end
+
+local function RestoreAllHitboxes()
+	for part, orig in pairs(originalHitboxes) do
+		if part and part.Parent and part:IsA("BasePart") then
+			pcall(function()
+				part.Size = orig.Size
+				part.CanCollide = orig.CanCollide
+				part.Massless = orig.Massless
+			end)
+		end
+		originalHitboxes[part] = nil
+	end
+end
+
+local function ApplyEnemyHitbox(enemy)
+	if not enemy then return end
+	local hrp = enemy:FindFirstChild("HumanoidRootPart")
+	if not hrp or not hrp:IsA("BasePart") then return end
+
+	if not CONFIG.ExpandHitbox then
+		local orig = originalHitboxes[hrp]
+		if orig then
+			pcall(function()
+				hrp.Size = orig.Size
+				hrp.CanCollide = orig.CanCollide
+				hrp.Massless = orig.Massless
+			end)
+			originalHitboxes[hrp] = nil
+		end
+		return
+	end
+
+	if not originalHitboxes[hrp] then
+		originalHitboxes[hrp] = {
+			Size = hrp.Size,
+			CanCollide = hrp.CanCollide,
+			Massless = hrp.Massless,
+		}
+	end
+
+	local sz = math.clamp(tonumber(CONFIG.HitboxSize) or 20, 4, 150)
+	pcall(function()
+		hrp.Size = Vector3.new(sz, sz, sz)
+		hrp.CanCollide = false
+		hrp.Massless = true
+	end)
 end
 
 -- ================= TELEPORT SYSTEM =================
@@ -543,7 +595,7 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= WEAPON SELECTION & NEW COMBAT =================
+-- ================= WEAPON SELECTION & NO-CLICK M1 COMBAT =================
 local enemyIgnore = setmetatable({}, { __mode = "k" })
 local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
 
@@ -636,14 +688,55 @@ local function EquipTool()
 	return nil
 end
 
--- ================= ENEMY FINDING, MAGNET & HOVER ATTACK =================
+local function GetAttackRemotesForTool(tool)
+	if not tool then return {} end
+	local cached = cachedAttackRemotes[tool.Name]
+	if cached then return cached end
+
+	local found = {}
+	local function scan(container)
+		if not container then return end
+		for _, d in ipairs(container:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+				local n = string.lower(d.Name)
+				if string.find(n, "attack", 1, true)
+					or string.find(n, "combat", 1, true)
+					or string.find(n, "swing", 1, true)
+					or string.find(n, "slash", 1, true)
+					or string.find(n, "punch", 1, true)
+					or string.find(n, "hit", 1, true)
+					or string.find(n, "m1", 1, true)
+				then
+					table.insert(found, d)
+				end
+			end
+		end
+	end
+
+	scan(tool)
+	scan(Remotes)
+	cachedAttackRemotes[tool.Name] = found
+	return found
+end
+
+-- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
 local function IsAliveEnemy(enemy, now)
-	if not enemy or not enemy.Parent then return false end
-	if (enemyIgnore[enemy] or 0) > now then return false end
+	if not enemy or not enemy.Parent then
+		if enemy then ApplyEnemyHitbox(enemy) end
+		return false
+	end
+	if (enemyIgnore[enemy] or 0) > now then
+		ApplyEnemyHitbox(enemy)
+		return false
+	end
 	if enemy:FindFirstChildOfClass("ForceField") then return false end
 	local hum = enemy:FindFirstChildOfClass("Humanoid")
 	local part = enemy:FindFirstChild("HumanoidRootPart")
-	return hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+	local alive = hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+	if not alive then
+		ApplyEnemyHitbox(enemy)
+	end
+	return alive
 end
 
 local function FindEnemy(name, root)
@@ -676,6 +769,7 @@ local function BringEnemies(enemyName, anchorPos, matchPrefix)
 			if matched then
 				local eRoot = enemy.HumanoidRootPart
 				if (eRoot.Position - anchorPos).Magnitude <= CONFIG.BringRadius then
+					ApplyEnemyHitbox(enemy)
 					eRoot.CFrame = CFrame.new(anchorPos)
 					eRoot.AssemblyLinearVelocity = Vector3.zero
 					eRoot.CanCollide = false
@@ -687,24 +781,24 @@ local function BringEnemies(enemyName, anchorPos, matchPrefix)
 	return grouped
 end
 
-local function PerformHoverAttack(tool, groupedEnemies)
+local function PerformNoClickM1(tool, groupedEnemies)
 	local char = LocalPlayer.Character
 	if not tool or not char or tool.Parent ~= char then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
 
+	tool.Enabled = false
 	tool.Enabled = true
 	pcall(tool.Activate, tool)
 
-	-- Chỉ click chuột ảo khi menu đang đóng để không chặn thao tác bấm tab UI
-	local menuClosed = not (Main and Main.Visible)
-	if menuClosed and okVIM and VirtualInputManager then
-		pcall(function()
-			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
-			task.defer(function()
-				pcall(VirtualInputManager.SendMouseButtonEvent, VirtualInputManager, 0, 0, 0, false, game, 1)
-			end)
-		end)
+	local remotes = GetAttackRemotesForTool(tool)
+	for _, r in ipairs(remotes) do
+		if r:IsA("RemoteEvent") then
+			pcall(r.FireServer, r, groupedEnemies)
+			pcall(r.FireServer, r, tool)
+		elseif r:IsA("RemoteFunction") then
+			pcall(r.InvokeServer, r, groupedEnemies)
+		end
 	end
 
 	local handle = tool:FindFirstChild("Handle")
@@ -757,6 +851,7 @@ local function EngageTarget(root, target, tool, matchPrefix)
 			lastTargetHp = targetHum.Health
 			lastTargetDmgTime = now
 		elseif (now - lastTargetDmgTime) >= 5 then
+			ApplyEnemyHitbox(target)
 			enemyIgnore[target] = now + 10
 			lastTarget = nil
 			NotifyEvery("skipmob", 5, "farm", "NPC took no damage, switching target", 2)
@@ -764,8 +859,10 @@ local function EngageTarget(root, target, tool, matchPrefix)
 		end
 	end
 
+	ApplyEnemyHitbox(target)
 	local targetRoot = target.HumanoidRootPart
-	local hoverPos = targetRoot.Position + Vector3.new(0, CONFIG.HoverHeight, 0)
+	local distStuds = tonumber(CONFIG.HoverHeight) or 7.5
+	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
 	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 
@@ -773,7 +870,7 @@ local function EngageTarget(root, target, tool, matchPrefix)
 	if #grouped == 0 then
 		table.insert(grouped, target)
 	end
-	PerformHoverAttack(tool, grouped)
+	PerformNoClickM1(tool, grouped)
 end
 
 local function FarmLevel(root)
@@ -1098,6 +1195,7 @@ end)
 
 -- ================= MAIN LOOP =================
 RunService.Heartbeat:Connect(function()
+	if not scriptAlive then return end
 	local now = os.clock()
 	if now - lastUpdate < CONFIG.UpdateDelay then return end
 	lastUpdate = now
@@ -1154,6 +1252,23 @@ ScreenGui.ResetOnSpawn = false
 ScreenGui.DisplayOrder = 40
 ScreenGui.Parent = PlayerGui
 
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if not gameProcessed and input.KeyCode == Enum.KeyCode.End then
+		scriptAlive = false
+		CONFIG.AutoFarm = false
+		CONFIG.AutoBoss = false
+		CONFIG.KillAura = false
+		CONFIG.AutoKenFarm = false
+		CONFIG.AutoChest = false
+		CONFIG.AutoBusoFarm = false
+		RestoreAllHitboxes()
+		StopPatrol()
+		StopTeleport()
+		ScreenGui:Destroy()
+		NotifyGui:Destroy()
+	end
+end)
+
 local function Tween(obj, duration, props)
 	local t = TweenService:Create(obj, TweenInfo.new(duration, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), props)
 	t:Play()
@@ -1205,7 +1320,7 @@ local function MakeDraggable(handle, target)
 	return function() return dragged end
 end
 
-local OpenButton = Create("TextButton", ScreenGui, {
+OpenButton = Create("TextButton", ScreenGui, {
 	Size = UDim2.fromOffset(44, 44),
 	Position = UDim2.fromOffset(20, 100),
 	Text = "NA",
@@ -1424,7 +1539,7 @@ local function Page(name)
 	Create("UIListLayout", Body, { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder })
 
 	pages[name] = { Frame = Body, Button = button, Indicator = indicator }
-	button.Activated:Connect(function() SelectPage(name) end)
+	button.MouseButton1Click:Connect(function() SelectPage(name) end)
 end
 
 local function Section(title)
@@ -1476,7 +1591,7 @@ local function ActionButton(label, accentColor, onClick)
 	btn.MouseLeave:Connect(function()
 		Tween(btn, 0.12, { BackgroundTransparency = 0, BackgroundColor3 = accentColor or THEME.Card })
 	end)
-	if onClick then btn.Activated:Connect(onClick) end
+	if onClick then btn.MouseButton1Click:Connect(onClick) end
 	return btn
 end
 
@@ -1536,7 +1651,7 @@ local function Toggle(label, getter, setter)
 
 	hit.MouseEnter:Connect(function() Tween(card, 0.12, { BackgroundColor3 = THEME.CardHover }) end)
 	hit.MouseLeave:Connect(function() Tween(card, 0.12, { BackgroundColor3 = THEME.Card }) end)
-	hit.Activated:Connect(function()
+	hit.MouseButton1Click:Connect(function()
 		setter(not getter())
 		refresh(true)
 		local on = getter()
@@ -1662,7 +1777,10 @@ local StatLevel, StatBeli, StatQuest, StatEnemy = statusRows[1], statusRows[2], 
 Section("Auto Farm Level")
 ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
 	ResetQuest()
-	if not on then StopPatrol() end
+	if not on then
+		StopPatrol()
+		RestoreAllHitboxes()
+	end
 end)
 
 local ModeButton = ActionButton(
@@ -1693,7 +1811,7 @@ local function RefreshQuestList()
 			Text = ("  %s (Lv %d) - %s x%d%s"):format(q.Group, q.LevelReq, q.Enemy, q.Count, unlocked and "" or " [LOCK]"),
 		})
 		AddCorner(button, 5)
-		button.Activated:Connect(function()
+		button.MouseButton1Click:Connect(function()
 			if GetValue("Level", 1) < q.LevelReq then
 				Notify("info", "Level " .. q.LevelReq .. " required", 3)
 				return
@@ -1706,7 +1824,7 @@ local function RefreshQuestList()
 	end
 end
 
-ModeButton.Activated:Connect(function()
+ModeButton.MouseButton1Click:Connect(function()
 	local manual = CONFIG.QuestMode == "Auto"
 	CONFIG.QuestMode = manual and "Manual" or "Auto"
 	CONFIG.ManualQuest = nil
@@ -1716,6 +1834,40 @@ ModeButton.Activated:Connect(function()
 	if manual then RefreshQuestList() end
 	ResetQuest()
 end)
+
+Section("Combat Distance & NPC Hitbox")
+InputRow("Combat Distance (studs)", tostring(CONFIG.HoverHeight), "2 - 100", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 2 and n <= 100 then
+		CONFIG.HoverHeight = math.floor(n * 100) / 100
+		Notify("farm", "Combat distance: " .. tostring(CONFIG.HoverHeight) .. " studs", 2.5)
+	else
+		Notify("info", "Use a distance between 2 and 100 studs", 2.5)
+	end
+	box.Text = tostring(CONFIG.HoverHeight)
+end, function() return tostring(CONFIG.HoverHeight) end)
+
+ConfigToggle("Expand NPC Hitbox", "ExpandHitbox", function(on)
+	if not on then
+		RestoreAllHitboxes()
+	elseif lastTarget then
+		ApplyEnemyHitbox(lastTarget)
+	end
+end)
+
+InputRow("NPC Hitbox Size (studs)", tostring(CONFIG.HitboxSize), "4 - 150", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 4 and n <= 150 then
+		CONFIG.HitboxSize = math.floor(n * 10) / 10
+		if CONFIG.ExpandHitbox and lastTarget then
+			ApplyEnemyHitbox(lastTarget)
+		end
+		Notify("farm", "NPC hitbox size: " .. tostring(CONFIG.HitboxSize) .. " studs", 2.5)
+	else
+		Notify("info", "Use a hitbox size between 4 and 150 studs", 2.5)
+	end
+	box.Text = tostring(CONFIG.HitboxSize)
+end, function() return tostring(CONFIG.HitboxSize) end)
 
 Section("Choose Weapon")
 local WEAPON_MODE_LABELS = {
@@ -1734,7 +1886,7 @@ local SelectedWeaponLbl = InputRow("Selected Weapon", CONFIG.SelectedWeapon, "We
 	end
 end, function() return CONFIG.SelectedWeapon end)
 
-WeaponModeBtn.Activated:Connect(function()
+WeaponModeBtn.MouseButton1Click:Connect(function()
 	if CONFIG.WeaponMode == "AutoMelee" then
 		CONFIG.WeaponMode = "AutoSword"
 	elseif CONFIG.WeaponMode == "AutoSword" then
@@ -1769,7 +1921,7 @@ local function RefreshWeaponList()
 			Text = ("  %s%s"):format(tool.Name, tip),
 		})
 		AddCorner(btn, 5)
-		btn.Activated:Connect(function()
+		btn.MouseButton1Click:Connect(function()
 			CONFIG.SelectedWeapon = tool.Name
 			CONFIG.WeaponMode = "Custom"
 			SelectedWeaponLbl.Text = tool.Name
@@ -1783,7 +1935,10 @@ ActionButton("Refresh Weapon List", nil, RefreshWeaponList)
 
 Section("Boss Farm")
 ConfigToggle("Auto Farm Boss", "AutoBoss", function(on)
-	if not on then StopPatrol() end
+	if not on then
+		StopPatrol()
+		RestoreAllHitboxes()
+	end
 end)
 ConfigToggle("Auto Accept Boss Quest", "TakeBossQuest")
 
@@ -1817,7 +1972,7 @@ local function RefreshBossList()
 			Text = ("  %s (Lv %d) %s"):format(boss.Enemy, boss.LevelReq, alive and "[ALIVE]" or ""),
 		})
 		AddCorner(btn, 5)
-		btn.Activated:Connect(function()
+		btn.MouseButton1Click:Connect(function()
 			CONFIG.SelectedBoss = boss.Enemy
 			ResetQuest()
 			Notify("boss", "Selected boss: " .. boss.Enemy, 3)
@@ -1834,6 +1989,7 @@ ConfigToggle("Kill Aura (Nearby Mobs)", "KillAura", function(on)
 		killAuraOrigin = root and root.Position or nil
 	else
 		StopPatrol()
+		RestoreAllHitboxes()
 	end
 end)
 InputRow("Kill Aura Distance (studs)", tostring(CONFIG.KillAuraRange), "50 - 5000", function(box)
@@ -1967,7 +2123,7 @@ RefreshIslandList = function()
 				Text = ("  %s%s"):format(item.Name, distText),
 			})
 			AddCorner(btn, 5)
-			btn.Activated:Connect(function()
+			btn.MouseButton1Click:Connect(function()
 				TeleportToPosition(item.Position, item.Name)
 			end)
 		end
@@ -2012,6 +2168,7 @@ ActionButton("Save Settings", THEME.Accent, function()
 end)
 ActionButton("Reset Default Settings", nil, function()
 	CONFIG = CloneTable(DEFAULT_CONFIG)
+	RestoreAllHitboxes()
 	for _, refresh in ipairs(uiRefreshers) do refresh() end
 	SaveConfig()
 	Notify("info", "Settings reset to default", 3)
@@ -2026,7 +2183,7 @@ RefreshIslandList()
 local wasOpenDragged = MakeDraggable(OpenButton, OpenButton)
 MakeDraggable(Header, Main)
 
-OpenButton.Activated:Connect(function()
+OpenButton.MouseButton1Click:Connect(function()
 	if wasOpenDragged() then return end
 	Main.Visible = not Main.Visible
 	if Main.Visible then
@@ -2036,10 +2193,10 @@ OpenButton.Activated:Connect(function()
 		if QuestScroll.Visible then RefreshQuestList() end
 	end
 end)
-Close.Activated:Connect(function() Main.Visible = false end)
+Close.MouseButton1Click:Connect(function() Main.Visible = false end)
 
 task.spawn(function()
-	while ScreenGui.Parent do
+	while ScreenGui.Parent and scriptAlive do
 		StatLevel.Text = tostring(GetValue("Level", 1))
 		StatBeli.Text = "$" .. Fmt(GetBeli())
 		StatQuest.Text = currentQuestName or "None"
