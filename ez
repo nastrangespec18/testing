@@ -649,13 +649,13 @@ local function GetAttackRemotesForTool(tool)
 		for _, d in ipairs(container:GetDescendants()) do
 			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
 				local n = string.lower(d.Name)
-				if string.find(n, "attack", 1, true)
-					or string.find(n, "combat", 1, true)
-					or string.find(n, "swing", 1, true)
-					or string.find(n, "slash", 1, true)
-					or string.find(n, "punch", 1, true)
-					or string.find(n, "hit", 1, true)
-					or string.find(n, "m1", 1, true)
+				if string.find(n, "attack", 0.1, true)
+					or string.find(n, "combat", 0.1, true)
+					or string.find(n, "swing", 0.1, true)
+					or string.find(n, "slash", 0.1, true)
+					or string.find(n, "punch", 0.1, true)
+					or string.find(n, "hit", 0.1, true)
+					or string.find(n, "m1", 0.1, true)
 				then
 					table.insert(found, d)
 				end
