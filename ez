@@ -44,9 +44,7 @@ local DEFAULT_CONFIG = {
 	-- Weapon & Combat
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
-	HoverHeight = 7.5,
-	ExpandHitbox = false,
-	HitboxSize = 20,
+	HoverHeight = 10,
 	BringRadius = 40,
 	UpdateDelay = 0.08,
 	M1Cooldown = 0.14,
@@ -159,7 +157,6 @@ local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
 local cachedAttackRemotes = {}
-local originalHitboxes = setmetatable({}, { __mode = "k" })
 local Main, OpenButton = nil, nil
 local scriptAlive = true
 
@@ -331,53 +328,6 @@ local function StopTeleport()
 		teleTween:Cancel()
 		teleTween = nil
 	end
-end
-
-local function RestoreAllHitboxes()
-	for part, orig in pairs(originalHitboxes) do
-		if part and part.Parent and part:IsA("BasePart") then
-			pcall(function()
-				part.Size = orig.Size
-				part.CanCollide = orig.CanCollide
-				part.Massless = orig.Massless
-			end)
-		end
-		originalHitboxes[part] = nil
-	end
-end
-
-local function ApplyEnemyHitbox(enemy)
-	if not enemy then return end
-	local hrp = enemy:FindFirstChild("HumanoidRootPart")
-	if not hrp or not hrp:IsA("BasePart") then return end
-
-	if not CONFIG.ExpandHitbox then
-		local orig = originalHitboxes[hrp]
-		if orig then
-			pcall(function()
-				hrp.Size = orig.Size
-				hrp.CanCollide = orig.CanCollide
-				hrp.Massless = orig.Massless
-			end)
-			originalHitboxes[hrp] = nil
-		end
-		return
-	end
-
-	if not originalHitboxes[hrp] then
-		originalHitboxes[hrp] = {
-			Size = hrp.Size,
-			CanCollide = hrp.CanCollide,
-			Massless = hrp.Massless,
-		}
-	end
-
-	local sz = math.clamp(tonumber(CONFIG.HitboxSize) or 20, 4, 150)
-	pcall(function()
-		hrp.Size = Vector3.new(sz, sz, sz)
-		hrp.CanCollide = false
-		hrp.Massless = true
-	end)
 end
 
 -- ================= TELEPORT SYSTEM =================
@@ -721,22 +671,12 @@ end
 
 -- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
 local function IsAliveEnemy(enemy, now)
-	if not enemy or not enemy.Parent then
-		if enemy then ApplyEnemyHitbox(enemy) end
-		return false
-	end
-	if (enemyIgnore[enemy] or 0) > now then
-		ApplyEnemyHitbox(enemy)
-		return false
-	end
+	if not enemy or not enemy.Parent then return false end
+	if (enemyIgnore[enemy] or 0) > now then return false end
 	if enemy:FindFirstChildOfClass("ForceField") then return false end
 	local hum = enemy:FindFirstChildOfClass("Humanoid")
 	local part = enemy:FindFirstChild("HumanoidRootPart")
-	local alive = hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
-	if not alive then
-		ApplyEnemyHitbox(enemy)
-	end
-	return alive
+	return hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
 end
 
 local function FindEnemy(name, root)
@@ -769,7 +709,6 @@ local function BringEnemies(enemyName, anchorPos, matchPrefix)
 			if matched then
 				local eRoot = enemy.HumanoidRootPart
 				if (eRoot.Position - anchorPos).Magnitude <= CONFIG.BringRadius then
-					ApplyEnemyHitbox(enemy)
 					eRoot.CFrame = CFrame.new(anchorPos)
 					eRoot.AssemblyLinearVelocity = Vector3.zero
 					eRoot.CanCollide = false
@@ -781,6 +720,7 @@ local function BringEnemies(enemyName, anchorPos, matchPrefix)
 	return grouped
 end
 
+-- Cách M1 không dùng click chuột: kích hoạt trực tiếp Tool + gọi Remote đánh (nếu có) + chạm hitbox Handle
 local function PerformNoClickM1(tool, groupedEnemies)
 	local char = LocalPlayer.Character
 	if not tool or not char or tool.Parent ~= char then return end
@@ -851,7 +791,6 @@ local function EngageTarget(root, target, tool, matchPrefix)
 			lastTargetHp = targetHum.Health
 			lastTargetDmgTime = now
 		elseif (now - lastTargetDmgTime) >= 5 then
-			ApplyEnemyHitbox(target)
 			enemyIgnore[target] = now + 10
 			lastTarget = nil
 			NotifyEvery("skipmob", 5, "farm", "NPC took no damage, switching target", 2)
@@ -859,9 +798,8 @@ local function EngageTarget(root, target, tool, matchPrefix)
 		end
 	end
 
-	ApplyEnemyHitbox(target)
 	local targetRoot = target.HumanoidRootPart
-	local distStuds = tonumber(CONFIG.HoverHeight) or 7.5
+	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
 	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
@@ -1261,7 +1199,6 @@ UserInputService.InputBegan:Connect(function(input, gameProcessed)
 		CONFIG.AutoKenFarm = false
 		CONFIG.AutoChest = false
 		CONFIG.AutoBusoFarm = false
-		RestoreAllHitboxes()
 		StopPatrol()
 		StopTeleport()
 		ScreenGui:Destroy()
@@ -1777,11 +1714,19 @@ local StatLevel, StatBeli, StatQuest, StatEnemy = statusRows[1], statusRows[2], 
 Section("Auto Farm Level")
 ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
 	ResetQuest()
-	if not on then
-		StopPatrol()
-		RestoreAllHitboxes()
-	end
+	if not on then StopPatrol() end
 end)
+
+InputRow("NPC Distance (studs)", tostring(CONFIG.HoverHeight), "1 - 20", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 1 and n <= 20 then
+		CONFIG.HoverHeight = math.floor(n * 100) / 100
+		Notify("farm", "NPC distance: " .. tostring(CONFIG.HoverHeight) .. " studs", 2.5)
+	else
+		Notify("info", "Distance must be between 1 and 20 studs", 2.5)
+	end
+	box.Text = tostring(CONFIG.HoverHeight)
+end, function() return tostring(CONFIG.HoverHeight) end)
 
 local ModeButton = ActionButton(
 	CONFIG.QuestMode == "Manual" and (CONFIG.ManualQuest and ("Quest Mode: MANUAL (" .. CONFIG.ManualQuest.Group .. ")") or "Quest Mode: MANUAL (choose below)") or "Quest Mode: AUTO (best quest)",
@@ -1834,40 +1779,6 @@ ModeButton.MouseButton1Click:Connect(function()
 	if manual then RefreshQuestList() end
 	ResetQuest()
 end)
-
-Section("Combat Distance & NPC Hitbox")
-InputRow("Combat Distance (studs)", tostring(CONFIG.HoverHeight), "2 - 100", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 2 and n <= 100 then
-		CONFIG.HoverHeight = math.floor(n * 100) / 100
-		Notify("farm", "Combat distance: " .. tostring(CONFIG.HoverHeight) .. " studs", 2.5)
-	else
-		Notify("info", "Use a distance between 2 and 100 studs", 2.5)
-	end
-	box.Text = tostring(CONFIG.HoverHeight)
-end, function() return tostring(CONFIG.HoverHeight) end)
-
-ConfigToggle("Expand NPC Hitbox", "ExpandHitbox", function(on)
-	if not on then
-		RestoreAllHitboxes()
-	elseif lastTarget then
-		ApplyEnemyHitbox(lastTarget)
-	end
-end)
-
-InputRow("NPC Hitbox Size (studs)", tostring(CONFIG.HitboxSize), "4 - 150", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 4 and n <= 150 then
-		CONFIG.HitboxSize = math.floor(n * 10) / 10
-		if CONFIG.ExpandHitbox and lastTarget then
-			ApplyEnemyHitbox(lastTarget)
-		end
-		Notify("farm", "NPC hitbox size: " .. tostring(CONFIG.HitboxSize) .. " studs", 2.5)
-	else
-		Notify("info", "Use a hitbox size between 4 and 150 studs", 2.5)
-	end
-	box.Text = tostring(CONFIG.HitboxSize)
-end, function() return tostring(CONFIG.HitboxSize) end)
 
 Section("Choose Weapon")
 local WEAPON_MODE_LABELS = {
@@ -1935,10 +1846,7 @@ ActionButton("Refresh Weapon List", nil, RefreshWeaponList)
 
 Section("Boss Farm")
 ConfigToggle("Auto Farm Boss", "AutoBoss", function(on)
-	if not on then
-		StopPatrol()
-		RestoreAllHitboxes()
-	end
+	if not on then StopPatrol() end
 end)
 ConfigToggle("Auto Accept Boss Quest", "TakeBossQuest")
 
@@ -1989,7 +1897,6 @@ ConfigToggle("Kill Aura (Nearby Mobs)", "KillAura", function(on)
 		killAuraOrigin = root and root.Position or nil
 	else
 		StopPatrol()
-		RestoreAllHitboxes()
 	end
 end)
 InputRow("Kill Aura Distance (studs)", tostring(CONFIG.KillAuraRange), "50 - 5000", function(box)
@@ -2168,7 +2075,6 @@ ActionButton("Save Settings", THEME.Accent, function()
 end)
 ActionButton("Reset Default Settings", nil, function()
 	CONFIG = CloneTable(DEFAULT_CONFIG)
-	RestoreAllHitboxes()
 	for _, refresh in ipairs(uiRefreshers) do refresh() end
 	SaveConfig()
 	Notify("info", "Settings reset to default", 3)
