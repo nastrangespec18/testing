@@ -156,6 +156,7 @@ local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, lastBusoSpam, kenPausedUntil = 0, 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
+local Main = nil
 
 -- ================= NOTIFICATIONS =================
 local STYLES = {
@@ -693,8 +694,11 @@ local function PerformHoverAttack(tool, groupedEnemies)
 	lastM1 = os.clock()
 
 	tool.Enabled = true
+	pcall(tool.Activate, tool)
 
-	if okVIM and VirtualInputManager then
+	-- Chỉ click chuột ảo khi menu đang đóng để không chặn thao tác bấm tab UI
+	local menuClosed = not (Main and Main.Visible)
+	if menuClosed and okVIM and VirtualInputManager then
 		pcall(function()
 			VirtualInputManager:SendMouseButtonEvent(0, 0, 0, true, game, 1)
 			task.defer(function()
@@ -1231,7 +1235,7 @@ OpenButton.MouseLeave:Connect(function()
 	Tween(openStroke, 0.15, { Color = THEME.Border })
 end)
 
-local Main = Create("Frame", ScreenGui, {
+Main = Create("Frame", ScreenGui, {
 	Size = UDim2.new(0, 560, 0, 400),
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.fromScale(0.5, 0.5),
