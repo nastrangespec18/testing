@@ -196,8 +196,11 @@ local killAuraOrigin = nil
 local customTeleSpots = {}
 local cachedAttackRemotes = {}
 local lastFruitSkillAt = {}
-local silentAimActive = false
-local silentAimPart = nil
+
+-- Trạng thái khóa mục tiêu cho Fruit Skill (chỉ bật khi đang dùng Fruit để kết liễu NPC)
+local lockedFruitEnemy = nil
+local lockedFruitPart = nil
+local fruitSkillAimActive = false
 local codesRunning = false
 local Main, OpenButton, ScreenGui, NotifyGui = nil, nil, nil, nil
 local scriptAlive = true
@@ -210,24 +213,77 @@ local function TrackConnection(conn)
 	return conn
 end
 
--- ================= SILENT AIM HOOKS (MOUSE + REMOTES) =================
-local function IsSilentAimEnabled()
-	return scriptAlive
-		and CONFIG.AutoFruitMastery
-		and CONFIG.FruitSilentAim
-		and silentAimActive
-		and silentAimPart ~= nil
-		and silentAimPart.Parent ~= nil
+-- ================= HELPERS =================
+local function Fmt(n)
+	return (tostring(math.floor(tonumber(n) or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
 end
 
-local function GetSilentAimPosition()
-	if not IsSilentAimEnabled() then return nil end
-	return silentAimPart.Position
+local function GetValue(name, default)
+	local v = LocalPlayer:FindFirstChild(name)
+	return v and v.Value or default
 end
 
-local function GetSilentAimCFrame()
-	if not IsSilentAimEnabled() then return nil end
-	return CFrame.new(silentAimPart.Position)
+local function GetBeli()
+	local data = LocalPlayer:FindFirstChild("Data")
+	local second = data and data:FindFirstChild("SecondData")
+	local beli = second and second:FindFirstChild("Beli")
+	return beli and beli.Value or 0
+end
+
+local function GetRoot()
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum or hum.Health <= 0 then return nil end
+	return char:FindFirstChild("HumanoidRootPart"), char, hum
+end
+
+local function IsAliveEnemy(enemy)
+	if not enemy or not enemy.Parent then return false end
+	if enemy:FindFirstChildOfClass("ForceField") then return false end
+	local hum = enemy:FindFirstChildOfClass("Humanoid")
+	local part = enemy:FindFirstChild("HumanoidRootPart")
+	return hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
+end
+
+local function ClearFruitAimLock()
+	fruitSkillAimActive = false
+	lockedFruitEnemy = nil
+	lockedFruitPart = nil
+end
+
+-- ================= TARGETED AIM (ONLY FOR ACTIVE FRUIT SKILL ON LOCKED NPC) =================
+local function IsFruitAimLockValid()
+	if not scriptAlive or not CONFIG.AutoFruitMastery or not CONFIG.FruitSilentAim or not fruitSkillAimActive then
+		return false
+	end
+	if not IsAliveEnemy(lockedFruitEnemy) then
+		return false
+	end
+	local part = lockedFruitEnemy:FindFirstChild("HumanoidRootPart")
+	if not part or not part.Parent then
+		return false
+	end
+	lockedFruitPart = part
+	return true
+end
+
+local function GetLockedAimPosition()
+	if not IsFruitAimLockValid() then return nil end
+	return lockedFruitPart.Position
+end
+
+local function GetLockedAimRay(originPos)
+	local aimPos = GetLockedAimPosition()
+	if not aimPos then return nil end
+	local cam = workspace.CurrentCamera
+	local startPos = originPos or (cam and cam.CFrame.Position) or aimPos
+	local dir = aimPos - startPos
+	if dir.Magnitude < 1e-4 then
+		dir = Vector3.new(0, 0, -1)
+	else
+		dir = dir.Unit
+	end
+	return Ray.new(startPos, dir * 500)
 end
 
 local okMouse, playerMouse = pcall(function()
@@ -241,11 +297,15 @@ if okMouse and playerMouse and type(getrawmetatable) == "function" and type(setr
 			local oldIndex = mt.__index
 			setreadonly(mt, false)
 			mt.__index = function(self, key)
-				if self == playerMouse and IsSilentAimEnabled() then
+				if self == playerMouse and IsFruitAimLockValid() then
+					local aimPos = lockedFruitPart.Position
 					if key == "Hit" then
-						return GetSilentAimCFrame()
+						return CFrame.new(aimPos)
 					elseif key == "Target" then
-						return silentAimPart
+						return lockedFruitPart
+					elseif key == "UnitRay" then
+						local r = GetLockedAimRay(nil)
+						if r then return Ray.new(r.Origin, r.Direction.Unit) end
 					end
 				end
 				return oldIndex(self, key)
@@ -255,28 +315,16 @@ if okMouse and playerMouse and type(getrawmetatable) == "function" and type(setr
 	end)
 end
 
-if type(hookmetamethod) == "function" then
+if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
 	pcall(function()
 		local oldNamecall
 		oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
 			local method = getnamecallmethod()
-			if IsSilentAimEnabled() and (method == "FireServer" or method == "InvokeServer") then
-				local targetPos = GetSilentAimPosition()
-				if targetPos then
-					local args = { ... }
-					local changed = false
-					for i, arg in ipairs(args) do
-						if typeof(arg) == "Vector3" then
-							args[i] = targetPos
-							changed = true
-						elseif typeof(arg) == "CFrame" then
-							args[i] = CFrame.new(targetPos)
-							changed = true
-						end
-					end
-					if changed then
-						return oldNamecall(self, table.unpack(args))
-					end
+			if IsFruitAimLockValid() then
+				local cam = workspace.CurrentCamera
+				if self == cam and (method == "ViewportPointToRay" or method == "ScreenPointToRay") then
+					local r = GetLockedAimRay(cam and cam.CFrame.Position or nil)
+					if r then return r end
 				end
 			end
 			return oldNamecall(self, ...)
@@ -404,30 +452,6 @@ local function NotifyEvery(key, cooldown, kind, message, duration)
 	if os.clock() - (lastNotifyByKey[key] or 0) < cooldown then return end
 	lastNotifyByKey[key] = os.clock()
 	Notify(kind, message, duration)
-end
-
--- ================= HELPERS =================
-local function Fmt(n)
-	return (tostring(math.floor(tonumber(n) or 0)):reverse():gsub("(%d%d%d)", "%1,"):reverse():gsub("^,", ""))
-end
-
-local function GetValue(name, default)
-	local v = LocalPlayer:FindFirstChild(name)
-	return v and v.Value or default
-end
-
-local function GetBeli()
-	local data = LocalPlayer:FindFirstChild("Data")
-	local second = data and data:FindFirstChild("SecondData")
-	local beli = second and second:FindFirstChild("Beli")
-	return beli and beli.Value or 0
-end
-
-local function GetRoot()
-	local char = LocalPlayer.Character
-	local hum = char and char:FindFirstChildOfClass("Humanoid")
-	if not hum or hum.Health <= 0 then return nil end
-	return char:FindFirstChild("HumanoidRootPart"), char, hum
 end
 
 local function GetTools()
@@ -841,14 +865,6 @@ local function GetAttackRemotesForTool(tool)
 end
 
 -- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
-local function IsAliveEnemy(enemy)
-	if not enemy or not enemy.Parent then return false end
-	if enemy:FindFirstChildOfClass("ForceField") then return false end
-	local hum = enemy:FindFirstChildOfClass("Humanoid")
-	local part = enemy:FindFirstChild("HumanoidRootPart")
-	return hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
-end
-
 local function FindEnemy(name, root)
 	local enemies = workspace:FindFirstChild("Enemies")
 	if not enemies then return nil end
@@ -1048,7 +1064,7 @@ local function KillAura(root)
 	EngageTarget(root, best, EquipTool(), false)
 end
 
--- ================= FRUIT MASTERY FARM (SILENT AIM) =================
+-- ================= FRUIT MASTERY FARM (LOCKED TARGET SILENT AIM) =================
 local function GetOwnedFruitName()
 	local data = LocalPlayer:FindFirstChild("Data")
 	local df = data and data:FindFirstChild("DevilFruit")
@@ -1129,45 +1145,48 @@ local function TriggerFruitKey(keyName, holdSec)
 	end
 end
 
-local function UseFruitMasterySkills(fruitTool, targetRoot, groupedEnemies)
+local function UseFruitMasterySkills(fruitTool, targetEnemy, targetRoot)
 	local char = LocalPlayer.Character
-	if not fruitTool or not char or fruitTool.Parent ~= char or not targetRoot then return end
+	if not fruitTool or not char or fruitTool.Parent ~= char or not IsAliveEnemy(targetEnemy) or not targetRoot then
+		ClearFruitAimLock()
+		return
+	end
 
-	silentAimPart = targetRoot
-	silentAimActive = true
+	lockedFruitEnemy = targetEnemy
+	lockedFruitPart = targetRoot
+	fruitSkillAimActive = true
 
-	local aimPos = targetRoot.Position
-	local aimCF = CFrame.new(aimPos)
 	pcall(fruitTool.Activate, fruitTool)
 
 	for _, keyName in ipairs(FRUIT_SKILL_KEYS) do
 		if CONFIG.FruitSkills[keyName] then
+			if not IsAliveEnemy(lockedFruitEnemy) then
+				ClearFruitAimLock()
+				break
+			end
+			lockedFruitPart = lockedFruitEnemy:FindFirstChild("HumanoidRootPart")
+			if not lockedFruitPart then
+				ClearFruitAimLock()
+				break
+			end
+
 			local lastAt = lastFruitSkillAt[keyName] or 0
 			local cooldown = math.max((tonumber(CONFIG.FruitMasteryHold) or 0.35) + 0.45, 0.75)
 			if os.clock() - lastAt >= cooldown then
 				lastFruitSkillAt[keyName] = os.clock()
-
-				if targetRoot.Parent then
-					silentAimPart = targetRoot
-					aimPos = targetRoot.Position
-					aimCF = CFrame.new(aimPos)
-				end
-
 				TriggerFruitKey(keyName, CONFIG.FruitMasteryHold)
-
-				for _, r in ipairs(GetAttackRemotesForTool(fruitTool)) do
-					if r:IsA("RemoteEvent") then
-						pcall(r.FireServer, r, keyName, aimPos)
-						pcall(r.FireServer, r, aimCF)
-						pcall(r.FireServer, r, aimPos, groupedEnemies)
-					end
-				end
 			end
 		end
 	end
 end
 
 local function FindFruitMasteryTarget(root)
+	-- Ưu tiên giữ nguyên mục tiêu đang khóa nếu còn sống
+	if IsAliveEnemy(lockedFruitEnemy) then
+		return lockedFruitEnemy, lockedFruitEnemy.Name
+	end
+	ClearFruitAimLock()
+
 	local mode = CONFIG.FruitMasteryMode or "Quest"
 	if mode == "Boss" then
 		if not CONFIG.SelectedBoss then
@@ -1197,11 +1216,9 @@ local function FindFruitMasteryTarget(root)
 end
 
 local function FarmFruitMastery(root)
-	silentAimActive = false
-	silentAimPart = nil
-
 	local target, expectedName = FindFruitMasteryTarget(root)
 	if not target then
+		ClearFruitAimLock()
 		if expectedName then
 			local spawnPos = GetSpawnPosition(expectedName)
 			if spawnPos then
@@ -1220,7 +1237,10 @@ local function FarmFruitMastery(root)
 
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local targetRoot = target:FindFirstChild("HumanoidRootPart")
-	if not targetHum or not targetRoot or targetHum.MaxHealth <= 0 then return end
+	if not targetHum or not targetRoot or targetHum.MaxHealth <= 0 then
+		ClearFruitAimLock()
+		return
+	end
 
 	local hpPercent = (targetHum.Health / targetHum.MaxHealth) * 100
 	local threshold = math.clamp(tonumber(CONFIG.FruitMasteryHealth) or 25, 1, 100)
@@ -1230,16 +1250,21 @@ local function FarmFruitMastery(root)
 	end
 
 	if hpPercent > threshold then
+		ClearFruitAimLock()
 		PositionAboveEnemy(root, targetRoot.Position)
 		local mainTool = EquipTool()
 		PerformNoClickM1(mainTool, grouped)
 	else
 		local fruitTool = FindFruitTool()
 		if fruitTool then
+			lockedFruitEnemy = target
+			lockedFruitPart = targetRoot
+			fruitSkillAimActive = true
 			PositionAboveEnemy(root, targetRoot.Position)
 			EquipSpecificTool(fruitTool)
-			UseFruitMasterySkills(fruitTool, targetRoot, grouped)
+			UseFruitMasterySkills(fruitTool, target, targetRoot)
 		else
+			ClearFruitAimLock()
 			NotifyEvery("nofruit_tool", 15, "warn", "Devil Fruit tool not found for mastery finish", 3)
 			PositionAboveEnemy(root, targetRoot.Position)
 			PerformNoClickM1(EquipTool(), grouped)
@@ -1449,8 +1474,7 @@ end))
 
 TrackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	if not scriptAlive then return end
-	silentAimActive = false
-	silentAimPart = nil
+	ClearFruitAimLock()
 	killAuraOrigin = nil
 	startedQuestKey = nil
 	StopTeleport()
@@ -1483,16 +1507,14 @@ TrackConnection(RunService.Heartbeat:Connect(function()
 
 	local root = GetRoot()
 	if not root then
-		silentAimActive = false
-		silentAimPart = nil
+		ClearFruitAimLock()
 		return
 	end
 	if CONFIG.AutoFruitMastery then
 		FarmFruitMastery(root)
 		return
 	end
-	silentAimActive = false
-	silentAimPart = nil
+	ClearFruitAimLock()
 	if CONFIG.AutoKenFarm and AutoKenFarm(root) then return end
 	if CONFIG.AutoChest and AutoChest(root) then return end
 	if CONFIG.KillAura then
@@ -1539,8 +1561,7 @@ ScreenGui.Parent = PlayerGui
 
 local function CleanupScript()
 	scriptAlive = false
-	silentAimActive = false
-	silentAimPart = nil
+	ClearFruitAimLock()
 	CONFIG.AutoFarm = false
 	CONFIG.AutoBoss = false
 	CONFIG.AutoFruitMastery = false
@@ -2297,8 +2318,7 @@ end)
 Section("Fruit Mastery Farm")
 ConfigToggle("Auto Farm Fruit Mastery", "AutoFruitMastery", function(on)
 	if not on then
-		silentAimActive = false
-		silentAimPart = nil
+		ClearFruitAimLock()
 		StopPatrol()
 	end
 end)
