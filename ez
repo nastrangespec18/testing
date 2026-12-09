@@ -54,8 +54,9 @@ local DEFAULT_CONFIG = {
 	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
-	-- Fruit Mastery
+	-- Fruit Mastery & Silent Aim
 	AutoFruitMastery = false,
+	FruitSilentAim = true,
 	FruitMasteryHealth = 25,
 	FruitMasteryMode = "Quest", -- "Quest" | "Nearest" | "Boss"
 	FruitMasteryHold = 0.35,
@@ -137,7 +138,6 @@ end
 
 local loadedFromDisk = LoadConfig()
 
--- Luôn reset các trạng thái Auto Farm khi mới execute để tránh kẹt trạng thái cũ trên mobile
 CONFIG.AutoFarm = false
 CONFIG.AutoBoss = false
 CONFIG.AutoFruitMastery = false
@@ -196,6 +196,8 @@ local killAuraOrigin = nil
 local customTeleSpots = {}
 local cachedAttackRemotes = {}
 local lastFruitSkillAt = {}
+local silentAimActive = false
+local silentAimPart = nil
 local codesRunning = false
 local Main, OpenButton, ScreenGui, NotifyGui = nil, nil, nil, nil
 local scriptAlive = true
@@ -206,6 +208,80 @@ local function TrackConnection(conn)
 		table.insert(connections, conn)
 	end
 	return conn
+end
+
+-- ================= SILENT AIM HOOKS (MOUSE + REMOTES) =================
+local function IsSilentAimEnabled()
+	return scriptAlive
+		and CONFIG.AutoFruitMastery
+		and CONFIG.FruitSilentAim
+		and silentAimActive
+		and silentAimPart ~= nil
+		and silentAimPart.Parent ~= nil
+end
+
+local function GetSilentAimPosition()
+	if not IsSilentAimEnabled() then return nil end
+	return silentAimPart.Position
+end
+
+local function GetSilentAimCFrame()
+	if not IsSilentAimEnabled() then return nil end
+	return CFrame.new(silentAimPart.Position)
+end
+
+local okMouse, playerMouse = pcall(function()
+	return LocalPlayer:GetMouse()
+end)
+
+if okMouse and playerMouse and type(getrawmetatable) == "function" and type(setreadonly) == "function" then
+	pcall(function()
+		local mt = getrawmetatable(playerMouse)
+		if mt and type(mt.__index) == "function" then
+			local oldIndex = mt.__index
+			setreadonly(mt, false)
+			mt.__index = function(self, key)
+				if self == playerMouse and IsSilentAimEnabled() then
+					if key == "Hit" then
+						return GetSilentAimCFrame()
+					elseif key == "Target" then
+						return silentAimPart
+					end
+				end
+				return oldIndex(self, key)
+			end
+			setreadonly(mt, true)
+		end
+	end)
+end
+
+if type(hookmetamethod) == "function" then
+	pcall(function()
+		local oldNamecall
+		oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
+			local method = getnamecallmethod()
+			if IsSilentAimEnabled() and (method == "FireServer" or method == "InvokeServer") then
+				local targetPos = GetSilentAimPosition()
+				if targetPos then
+					local args = { ... }
+					local changed = false
+					for i, arg in ipairs(args) do
+						if typeof(arg) == "Vector3" then
+							args[i] = targetPos
+							changed = true
+						elseif typeof(arg) == "CFrame" then
+							args[i] = CFrame.new(targetPos)
+							changed = true
+						end
+					end
+					if changed then
+						return oldNamecall(self, table.unpack(args))
+					end
+				end
+			end
+			return oldNamecall(self, ...)
+		end)
+	end)
 end
 
 -- ================= NOTIFICATIONS =================
@@ -972,7 +1048,7 @@ local function KillAura(root)
 	EngageTarget(root, best, EquipTool(), false)
 end
 
--- ================= FRUIT MASTERY FARM (VIRTUAL AIM WITHOUT MOVING REAL MOUSE) =================
+-- ================= FRUIT MASTERY FARM (SILENT AIM) =================
 local function GetOwnedFruitName()
 	local data = LocalPlayer:FindFirstChild("Data")
 	local df = data and data:FindFirstChild("DevilFruit")
@@ -1016,15 +1092,11 @@ local function EquipSpecificTool(tool)
 	return tool
 end
 
--- Hướng thân/hướng nhìn nhân vật thẳng về phía NPC mà không chạm vào con trỏ chuột thật
-local function AimCharacterAtPosition(root, aimPos)
+local function PositionAboveEnemy(root, aimPos)
 	if not root or typeof(aimPos) ~= "Vector3" then return end
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local standPos = aimPos + Vector3.new(0, distStuds, 0)
-	if (standPos - aimPos).Magnitude < 0.05 then
-		standPos = aimPos + Vector3.new(0, 4, 0)
-	end
-	root.CFrame = CFrame.lookAt(standPos, aimPos)
+	root.CFrame = CFrame.new(standPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 end
 
@@ -1061,8 +1133,11 @@ local function UseFruitMasterySkills(fruitTool, targetRoot, groupedEnemies)
 	local char = LocalPlayer.Character
 	if not fruitTool or not char or fruitTool.Parent ~= char or not targetRoot then return end
 
+	silentAimPart = targetRoot
+	silentAimActive = true
+
 	local aimPos = targetRoot.Position
-	local aimCF = targetRoot.CFrame
+	local aimCF = CFrame.new(aimPos)
 	pcall(fruitTool.Activate, fruitTool)
 
 	for _, keyName in ipairs(FRUIT_SKILL_KEYS) do
@@ -1072,11 +1147,10 @@ local function UseFruitMasterySkills(fruitTool, targetRoot, groupedEnemies)
 			if os.clock() - lastAt >= cooldown then
 				lastFruitSkillAt[keyName] = os.clock()
 
-				local root = GetRoot()
-				if root and targetRoot.Parent then
-					AimCharacterAtPosition(root, targetRoot.Position)
+				if targetRoot.Parent then
+					silentAimPart = targetRoot
 					aimPos = targetRoot.Position
-					aimCF = targetRoot.CFrame
+					aimCF = CFrame.new(aimPos)
 				end
 
 				TriggerFruitKey(keyName, CONFIG.FruitMasteryHold)
@@ -1084,7 +1158,7 @@ local function UseFruitMasterySkills(fruitTool, targetRoot, groupedEnemies)
 				for _, r in ipairs(GetAttackRemotesForTool(fruitTool)) do
 					if r:IsA("RemoteEvent") then
 						pcall(r.FireServer, r, keyName, aimPos)
-						pcall(r.FireServer, r, aimPos, aimCF)
+						pcall(r.FireServer, r, aimCF)
 						pcall(r.FireServer, r, aimPos, groupedEnemies)
 					end
 				end
@@ -1123,6 +1197,9 @@ local function FindFruitMasteryTarget(root)
 end
 
 local function FarmFruitMastery(root)
+	silentAimActive = false
+	silentAimPart = nil
+
 	local target, expectedName = FindFruitMasteryTarget(root)
 	if not target then
 		if expectedName then
@@ -1153,18 +1230,18 @@ local function FarmFruitMastery(root)
 	end
 
 	if hpPercent > threshold then
-		AimCharacterAtPosition(root, targetRoot.Position)
+		PositionAboveEnemy(root, targetRoot.Position)
 		local mainTool = EquipTool()
 		PerformNoClickM1(mainTool, grouped)
 	else
 		local fruitTool = FindFruitTool()
 		if fruitTool then
-			AimCharacterAtPosition(root, targetRoot.Position)
+			PositionAboveEnemy(root, targetRoot.Position)
 			EquipSpecificTool(fruitTool)
 			UseFruitMasterySkills(fruitTool, targetRoot, grouped)
 		else
 			NotifyEvery("nofruit_tool", 15, "warn", "Devil Fruit tool not found for mastery finish", 3)
-			AimCharacterAtPosition(root, targetRoot.Position)
+			PositionAboveEnemy(root, targetRoot.Position)
 			PerformNoClickM1(EquipTool(), grouped)
 		end
 	end
@@ -1372,6 +1449,8 @@ end))
 
 TrackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	if not scriptAlive then return end
+	silentAimActive = false
+	silentAimPart = nil
 	killAuraOrigin = nil
 	startedQuestKey = nil
 	StopTeleport()
@@ -1403,11 +1482,17 @@ TrackConnection(RunService.Heartbeat:Connect(function()
 	end
 
 	local root = GetRoot()
-	if not root then return end
+	if not root then
+		silentAimActive = false
+		silentAimPart = nil
+		return
+	end
 	if CONFIG.AutoFruitMastery then
 		FarmFruitMastery(root)
 		return
 	end
+	silentAimActive = false
+	silentAimPart = nil
 	if CONFIG.AutoKenFarm and AutoKenFarm(root) then return end
 	if CONFIG.AutoChest and AutoChest(root) then return end
 	if CONFIG.KillAura then
@@ -1454,6 +1539,8 @@ ScreenGui.Parent = PlayerGui
 
 local function CleanupScript()
 	scriptAlive = false
+	silentAimActive = false
+	silentAimPart = nil
 	CONFIG.AutoFarm = false
 	CONFIG.AutoBoss = false
 	CONFIG.AutoFruitMastery = false
@@ -2209,8 +2296,13 @@ end)
 
 Section("Fruit Mastery Farm")
 ConfigToggle("Auto Farm Fruit Mastery", "AutoFruitMastery", function(on)
-	if not on then StopPatrol() end
+	if not on then
+		silentAimActive = false
+		silentAimPart = nil
+		StopPatrol()
+	end
 end)
+ConfigToggle("Silent Aim (NPC Target)", "FruitSilentAim")
 
 InputRow("Fruit Finish HP (%)", tostring(CONFIG.FruitMasteryHealth), "1 - 100", function(box)
 	local n = tonumber(box.Text)
