@@ -10,9 +10,17 @@ local okVU, VirtualUser = pcall(function()
 end)
 
 local LocalPlayer = Players.LocalPlayer
-local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
-local Remotes = ReplicatedStorage:WaitForChild("Remotes")
-local QuestsData = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Quests"))
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui", 30)
+local Remotes = ReplicatedStorage:WaitForChild("Remotes", 30)
+
+local okQuests, QuestsData = pcall(function()
+	local modules = ReplicatedStorage:FindFirstChild("Modules")
+	local qMod = modules and modules:FindFirstChild("Quests")
+	return qMod and require(qMod) or {}
+end)
+if not okQuests or type(QuestsData) ~= "table" then
+	QuestsData = {}
+end
 
 local FIRST_SEA_PLACE_ID = 75616037906915
 local MAX_LEVEL_FIRST_SEA = 675
