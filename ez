@@ -972,7 +972,7 @@ local function KillAura(root)
 	EngageTarget(root, best, EquipTool(), false)
 end
 
--- ================= FRUIT MASTERY FARM =================
+-- ================= FRUIT MASTERY FARM (VIRTUAL AIM WITHOUT MOVING REAL MOUSE) =================
 local function GetOwnedFruitName()
 	local data = LocalPlayer:FindFirstChild("Data")
 	local df = data and data:FindFirstChild("DevilFruit")
@@ -1016,6 +1016,18 @@ local function EquipSpecificTool(tool)
 	return tool
 end
 
+-- Hướng thân/hướng nhìn nhân vật thẳng về phía NPC mà không chạm vào con trỏ chuột thật
+local function AimCharacterAtPosition(root, aimPos)
+	if not root or typeof(aimPos) ~= "Vector3" then return end
+	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
+	local standPos = aimPos + Vector3.new(0, distStuds, 0)
+	if (standPos - aimPos).Magnitude < 0.05 then
+		standPos = aimPos + Vector3.new(0, 4, 0)
+	end
+	root.CFrame = CFrame.lookAt(standPos, aimPos)
+	root.AssemblyLinearVelocity = Vector3.zero
+end
+
 local function TriggerFruitKey(keyName, holdSec)
 	local keyCode = Enum.KeyCode[keyName]
 	if not keyCode then return end
@@ -1045,10 +1057,12 @@ local function TriggerFruitKey(keyName, holdSec)
 	end
 end
 
-local function UseFruitMasterySkills(fruitTool, targetPos, groupedEnemies)
+local function UseFruitMasterySkills(fruitTool, targetRoot, groupedEnemies)
 	local char = LocalPlayer.Character
-	if not fruitTool or not char or fruitTool.Parent ~= char then return end
+	if not fruitTool or not char or fruitTool.Parent ~= char or not targetRoot then return end
 
+	local aimPos = targetRoot.Position
+	local aimCF = targetRoot.CFrame
 	pcall(fruitTool.Activate, fruitTool)
 
 	for _, keyName in ipairs(FRUIT_SKILL_KEYS) do
@@ -1057,12 +1071,21 @@ local function UseFruitMasterySkills(fruitTool, targetPos, groupedEnemies)
 			local cooldown = math.max((tonumber(CONFIG.FruitMasteryHold) or 0.35) + 0.45, 0.75)
 			if os.clock() - lastAt >= cooldown then
 				lastFruitSkillAt[keyName] = os.clock()
+
+				local root = GetRoot()
+				if root and targetRoot.Parent then
+					AimCharacterAtPosition(root, targetRoot.Position)
+					aimPos = targetRoot.Position
+					aimCF = targetRoot.CFrame
+				end
+
 				TriggerFruitKey(keyName, CONFIG.FruitMasteryHold)
 
 				for _, r in ipairs(GetAttackRemotesForTool(fruitTool)) do
 					if r:IsA("RemoteEvent") then
-						pcall(r.FireServer, r, keyName, targetPos)
-						pcall(r.FireServer, r, targetPos, groupedEnemies)
+						pcall(r.FireServer, r, keyName, aimPos)
+						pcall(r.FireServer, r, aimPos, aimCF)
+						pcall(r.FireServer, r, aimPos, groupedEnemies)
 					end
 				end
 			end
@@ -1130,23 +1153,18 @@ local function FarmFruitMastery(root)
 	end
 
 	if hpPercent > threshold then
-		local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
-		root.CFrame = CFrame.new(targetRoot.Position + Vector3.new(0, distStuds, 0)) * CFrame.Angles(-math.pi / 2, 0, 0)
-		root.AssemblyLinearVelocity = Vector3.zero
+		AimCharacterAtPosition(root, targetRoot.Position)
 		local mainTool = EquipTool()
 		PerformNoClickM1(mainTool, grouped)
 	else
 		local fruitTool = FindFruitTool()
 		if fruitTool then
-			root.CFrame = CFrame.new(targetRoot.Position + Vector3.new(0, 18, 0)) * CFrame.Angles(-math.pi / 2, 0, 0)
-			root.AssemblyLinearVelocity = Vector3.zero
+			AimCharacterAtPosition(root, targetRoot.Position)
 			EquipSpecificTool(fruitTool)
-			UseFruitMasterySkills(fruitTool, targetRoot.Position, grouped)
+			UseFruitMasterySkills(fruitTool, targetRoot, grouped)
 		else
 			NotifyEvery("nofruit_tool", 15, "warn", "Devil Fruit tool not found for mastery finish", 3)
-			local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
-			root.CFrame = CFrame.new(targetRoot.Position + Vector3.new(0, distStuds, 0)) * CFrame.Angles(-math.pi / 2, 0, 0)
-			root.AssemblyLinearVelocity = Vector3.zero
+			AimCharacterAtPosition(root, targetRoot.Position)
 			PerformNoClickM1(EquipTool(), grouped)
 		end
 	end
