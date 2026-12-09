@@ -188,10 +188,11 @@ local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
 local lastMasteryCheck = 0
 local lastSkillFiredAt = 0
 
--- TỐI ƯU FPS: Tăng khoảng nghỉ (cooldown + padding) theo lời khuyên của bạn bạn
-local MASTERY_CHECK_INTERVAL = 1.8 -- Không spam check quá dày
-local SKILL_PACING_GAP = 1.2       -- Khoảng nghỉ tối thiểu giữa các chiêu là 1.2s
-local COOLDOWN_PADDING = 1.0       -- Cộng thêm 1 giây vào cooldown skill gốc để tránh spam
+-- TỐI ƯU FPS & FIX TARGET CŨ
+local MASTERY_CHECK_INTERVAL = 1.5
+local SKILL_PACING_GAP = 1.1
+local COOLDOWN_PADDING = 1.0
+local deadTargets = setmetatable({}, { __mode = "k" }) -- Đánh dấu NPC đã chết để không bao giờ kéo/bắn nhầm vào xác cũ
 
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
@@ -819,7 +820,38 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE) =================
+-- ================= ENEMY FINDING (LỌC SẠCH XÁC CHẾT) =================
+local function IsAliveEnemy(enemy)
+	if not enemy or not enemy.Parent or deadTargets[enemy] then return false end
+	if enemy:FindFirstChildOfClass("ForceField") then return false end
+	local hum = enemy:FindFirstChildOfClass("Humanoid")
+	local part = enemy:FindFirstChild("HumanoidRootPart")
+	if not hum or not part then return false end
+	if hum.Health <= 0 or hum:GetState() == Enum.HumanoidStateType.Dead then
+		deadTargets[enemy] = true
+		return false
+	end
+	return true
+end
+
+local function FindEnemy(name, root)
+	local enemies = workspace:FindFirstChild("Enemies")
+	if not enemies then return nil end
+	local best, bestRank, bestDist = nil, math.huge, math.huge
+	for _, enemy in ipairs(enemies:GetChildren()) do
+		if IsAliveEnemy(enemy) and (not name or string.find(enemy.Name, name, 1, true)) then
+			local part = enemy.HumanoidRootPart
+			local rank = (name and enemy.Name == name) and 1 or 2
+			local dist = (root.Position - part.Position).Magnitude
+			if rank < bestRank or (rank == bestRank and dist < bestDist) then
+				best, bestRank, bestDist = enemy, rank, dist
+			end
+		end
+	end
+	return best
+end
+
+-- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE & ACCURATE AIM) =================
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
 	if cached then return cached end
@@ -890,15 +922,28 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	local remote = GetSkillRemote(tool, data)
 	local root, char = GetRoot()
-	local targetRoot = targetModel and targetModel:FindFirstChild("HumanoidRootPart")
-	if not remote or not root or not targetRoot then return end
+	if not remote or not root then return end
+
+	-- SỬA LỖI BẮN VÀO XÁC CŨ: Kiểm tra mục tiêu ngay tại khoảnh khắc bóp cò. Nếu đã chết thì tìm ngay mục tiêu mới đang sống!
+	local activeTarget = targetModel
+	if not IsAliveEnemy(activeTarget) then
+		activeTarget = FindEnemy(currentEnemyName, root) or FindEnemy(nil, root)
+	end
+	if not IsAliveEnemy(activeTarget) then return end
+
+	local targetRoot = activeTarget:FindFirstChild("HumanoidRootPart")
+	if not targetRoot then return end
+
+	-- Xoay thẳng nhân vật về phía mục tiêu sống mới nhất và cập nhật lại vị trí đứng trên đầu nó
+	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
+	local freshHoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
+	root.CFrame = CFrame.lookAt(freshHoverPos, targetRoot.Position)
+	root.AssemblyLinearVelocity = Vector3.zero
 
 	local id = data.Identifier or key
 	local sendLook = data.SendLook == true or data.SendMouse == true
 	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
-	root.AssemblyLinearVelocity = Vector3.zero
 
-	-- TỐI ƯU: Thêm action time tối thiểu, tránh FireServer dồn dập
 	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.15, 0.12, 0.3)
 	if data.Holdable then
 		local mode = data.RemoteMode or "Release"
@@ -907,8 +952,12 @@ local function FireMasterySkill(tool, key, data, targetModel)
 				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
 			end)
 		end
-		task.wait(0.1) -- Tránh spam start/release quá sát nhau làm nghẽn thread
+		task.wait(0.1)
 		if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive then
+			-- Cập nhật lại hướng nhắm lần nữa nếu hold skill
+			if IsAliveEnemy(activeTarget) and activeTarget:FindFirstChild("HumanoidRootPart") then
+				look, handPos, aimPos = GetAimVector(root, char, activeTarget.HumanoidRootPart)
+			end
 			pcall(function()
 				if data.UseCancelHold then
 					remote:FireServer("CancelHold", sendLook and look or nil)
@@ -923,7 +972,6 @@ local function FireMasterySkill(tool, key, data, targetModel)
 		end)
 	end
 
-	-- SỬA LỖI: Áp dụng Cooldown thực tế + Cooldown Padding (1.0s) theo lời khuyên của bạn bạn
 	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
 	local baseCD = tonumber(data.Cooldown) or 3.5
@@ -934,11 +982,10 @@ local function FireMasterySkill(tool, key, data, targetModel)
 end
 
 local function TriggerMasterySkills(tool, targetModel, allowedMap)
-	if masterySkillsBusy or not tool or not targetModel then return end
+	if masterySkillsBusy or not tool or not IsAliveEnemy(targetModel) then return end
 	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	local now = os.clock()
 
-	-- TỐI ƯU FPS: Rate-limit chặt chẽ, không cho check liên tục
 	if now - lastMasteryCheck < MASTERY_CHECK_INTERVAL then return end
 	if now - lastSkillFiredAt < SKILL_PACING_GAP then return end
 	lastMasteryCheck = now
@@ -954,13 +1001,10 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	task.spawn(function()
 		pcall(function()
 			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
-			local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
-			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then return end
 			
-			-- Kiểm tra Tool hiện tại, tránh EquipTool liên tục gây tụt FPS
 			if tool.Parent ~= LocalPlayer.Character then
 				EquipSpecificTool(tool)
-				task.wait(0.12) -- Đợi tool hoàn toàn sẵn sàng
+				task.wait(0.1)
 			end
 			
 			if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive and tool.Parent == LocalPlayer.Character then
@@ -968,7 +1012,6 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 			end
 		end)
 		
-		-- Sau khi dùng skill, nghỉ thêm một nhịp ngắn trước khi giải phóng trạng thái bận
 		task.wait(0.15)
 		masterySkillsBusy = false
 	end)
@@ -976,7 +1019,8 @@ end
 
 local function PerformGunAimM1(tool, target)
 	local root, char = GetRoot()
-	local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
+	if not IsAliveEnemy(target) then return end
+	local targetRoot = target:FindFirstChild("HumanoidRootPart")
 	if not tool or not root or not char or not targetRoot then return end
 	if tool.Parent ~= char then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
@@ -1019,32 +1063,7 @@ local function PerformGunAimM1(tool, target)
 	end
 end
 
--- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
-local function IsAliveEnemy(enemy)
-	if not enemy or not enemy.Parent then return false end
-	if enemy:FindFirstChildOfClass("ForceField") then return false end
-	local hum = enemy:FindFirstChildOfClass("Humanoid")
-	local part = enemy:FindFirstChild("HumanoidRootPart")
-	return hum and part and hum.Health > 0 and hum:GetState() ~= Enum.HumanoidStateType.Dead
-end
-
-local function FindEnemy(name, root)
-	local enemies = workspace:FindFirstChild("Enemies")
-	if not enemies then return nil end
-	local best, bestRank, bestDist = nil, math.huge, math.huge
-	for _, enemy in ipairs(enemies:GetChildren()) do
-		if IsAliveEnemy(enemy) and string.find(enemy.Name, name, 1, true) then
-			local part = enemy.HumanoidRootPart
-			local rank = enemy.Name == name and 1 or 2
-			local dist = (root.Position - part.Position).Magnitude
-			if rank < bestRank or (rank == bestRank and dist < bestDist) then
-				best, bestRank, bestDist = enemy, rank, dist
-			end
-		end
-	end
-	return best
-end
-
+-- ================= MAGNET & NO-CLICK M1 =================
 local function BringEnemies(enemyName, anchorPos, matchPrefix)
 	local folder = workspace:FindFirstChild("Enemies")
 	local grouped = {}
@@ -1090,10 +1109,12 @@ local function PerformNoClickM1(tool, groupedEnemies)
 	local handle = tool:FindFirstChild("Handle")
 	if handle and type(firetouchinterest) == "function" then
 		for _, enemy in ipairs(groupedEnemies) do
-			local eRoot = enemy and enemy:FindFirstChild("HumanoidRootPart")
-			if eRoot then
-				pcall(firetouchinterest, handle, eRoot, 0)
-				pcall(firetouchinterest, handle, eRoot, 1)
+			if IsAliveEnemy(enemy) then
+				local eRoot = enemy:FindFirstChild("HumanoidRootPart")
+				if eRoot then
+					pcall(firetouchinterest, handle, eRoot, 0)
+					pcall(firetouchinterest, handle, eRoot, 1)
+				end
 			end
 		end
 	end
@@ -1130,14 +1151,21 @@ end
 
 local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 	if not CONFIG.AutoFarm and not CONFIG.AutoBoss and not CONFIG.KillAura then return end
+	-- Bỏ qua ngay nếu target vừa chết trong frame này
+	if not IsAliveEnemy(target) then return end
+
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
-	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
+	
+	-- Cố định tọa độ mục tiêu hiện tại để tránh dùng nhầm xác cũ
+	local currentTargetPos = targetRoot.Position
+	local hoverPos = currentTargetPos + Vector3.new(0, distStuds, 0)
 	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	local grouped = BringEnemies(target.Name, targetRoot.Position, matchPrefix)
+	-- Gom các quái sống xung quanh về đúng vị trí của mục tiêu MỚI này
+	local grouped = BringEnemies(target.Name, currentTargetPos, matchPrefix)
 	if #grouped == 0 then
 		table.insert(grouped, target)
 	end
@@ -1153,7 +1181,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 						EquipSpecificTool(fruitTool)
 					end
 					if not masterySkillsBusy then
-						root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+						root.CFrame = CFrame.lookAt(hoverPos, currentTargetPos)
 					end
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
 					return
@@ -1166,7 +1194,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 					if gunTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(gunTool)
 					end
-					root.CFrame = CFrame.lookAt(hoverPos, targetRoot.Position)
+					root.CFrame = CFrame.lookAt(hoverPos, currentTargetPos)
 					TriggerMasterySkills(gunTool, target, CONFIG.GunSkills)
 					if not masterySkillsBusy then
 						PerformGunAimM1(gunTool, target)
