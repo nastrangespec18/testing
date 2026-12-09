@@ -3,6 +3,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = select(1, pcall(function() return game:GetService("VirtualInputManager") end)) and game:GetService("VirtualInputManager") or nil
 local HttpService = game:GetService("HttpService")
 
 local okVU, VirtualUser = pcall(function()
@@ -24,10 +25,17 @@ local FIRST_SEA_PLACE_ID = 75616037906915
 local MAX_LEVEL_FIRST_SEA = 675
 local CONFIG_FILE = "NACheat_Hub_Config.json"
 local STAGE_EXP = { 0, 4000, 12000, 24000, 48000, 60000 }
-local FRUIT_SKILL_KEYS = { "Z", "X", "C", "V", "F" }
 local CODES = {
 	"BETATESTER", "RELEASE", "NEWUPDATE", "THUNDERFRUIT",
 	"PROJECT_REMASTERED", "SORRYFORERROR", "SORRYFORERROR2",
+}
+local MASTERY_SKILL_KEYS = { "Z", "X", "C", "V", "F" }
+local KEY_TO_ENUM = {
+	Z = Enum.KeyCode.Z,
+	X = Enum.KeyCode.X,
+	C = Enum.KeyCode.C,
+	V = Enum.KeyCode.V,
+	F = Enum.KeyCode.F,
 }
 
 local STATS = {
@@ -49,9 +57,12 @@ local DEFAULT_CONFIG = {
 	IgnoreBossQuests = false,
 	QuestMode = "Auto",
 	ManualQuest = nil,
-	-- Fruit Mastery Combo (Melee -> Fruit at HP%)
-	FruitHpThreshold = 20,
+	-- Mastery Farm (kèm theo Auto Farm Level)
+	AutoMastery = false,
+	MasteryType = "Fruit", -- "Fruit" | "Gun"
+	MasteryHpPercent = 15,
 	FruitSkills = { Z = true, X = true, C = true, V = true, F = false },
+	GunSkills = { Z = true, X = true, C = false, V = false, F = false },
 	-- Weapon & Combat
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
@@ -99,17 +110,10 @@ local function LoadConfig()
 	if not okJson or type(decoded) ~= "table" then return false end
 
 	for k, v in pairs(decoded) do
-		if k == "Stats" and type(v) == "table" then
+		if (k == "Stats" or k == "FruitSkills" or k == "GunSkills") and type(v) == "table" then
 			for sk, sv in pairs(v) do
 				if CONFIG[k][sk] ~= nil and type(sv) == "boolean" then
 					CONFIG[k][sk] = sv
-				end
-			end
-		elseif k == "FruitSkills" and type(v) == "table" then
-			for fk, fv in pairs(v) do
-				local up = string.upper(tostring(fk))
-				if CONFIG.FruitSkills[up] ~= nil and type(fv) == "boolean" then
-					CONFIG.FruitSkills[up] = fv
 				end
 			end
 		elseif k == "ManualQuest" and type(v) == "table" then
@@ -138,6 +142,7 @@ local loadedFromDisk = LoadConfig()
 
 -- Luôn reset các trạng thái Auto Farm khi mới execute để tránh kẹt trạng thái cũ trên mobile
 CONFIG.AutoFarm = false
+CONFIG.AutoMastery = false
 CONFIG.AutoBoss = false
 CONFIG.KillAura = false
 CONFIG.AutoKenFarm = false
@@ -188,23 +193,24 @@ local HAKI_MARKERS = { "Buso", "HasBuso", "Haki", "Enhancement", "Armament", "Bu
 local currentQuestKey, startedQuestKey = nil, nil
 local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
+local lastSkillScan = 0
+local SKILL_SCAN_INTERVAL = 3.0
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
 local killAuraOrigin = nil
 local customTeleSpots = {}
 local cachedAttackRemotes = {}
 local codesRunning = false
+local masterySkillsBusy = false
+local skillConfigCache = setmetatable({}, { __mode = "k" })
+local skillNextUse = setmetatable({}, { __mode = "k" })
 local Main, OpenButton, ScreenGui, NotifyGui = nil, nil, nil, nil
 local scriptAlive = true
 local connections = {}
 
--- Fruit mastery combo state
-local FRUIT_CAST_INTERVAL = 0.45
-local lastFruitScan = 0
-local fruitCasting = false
-local finishingNpc = nil
-local fruitSetupCache = setmetatable({}, { __mode = "k" })
-local fruitSkillNextTime = setmetatable({}, { __mode = "k" })
+-- Aim hook state (chỉ hướng điểm aim/camera/remote vào NPC, không quay cả người character)
+local aimTargetPart = nil
+local aimHookInstalled = false
 
 local function TrackConnection(conn)
 	if conn then
@@ -219,6 +225,7 @@ local STYLES = {
 	complete = { "COMPLETE", Color3.fromRGB(250, 204, 21) },
 	level = { "LEVEL UP", Color3.fromRGB(52, 211, 153) },
 	farm = { "FARM", Color3.fromRGB(74, 222, 128) },
+	mastery = { "MASTERY", Color3.fromRGB(251, 146, 60) },
 	boss = { "BOSS", Color3.fromRGB(244, 63, 94) },
 	haki = { "HAKI", Color3.fromRGB(129, 140, 248) },
 	ken = { "KEN", Color3.fromRGB(45, 212, 191) },
@@ -390,15 +397,132 @@ local function ResetQuest()
 	currentQuestKey, startedQuestKey = nil, nil
 end
 
-local function StopAutoFarmState()
+local function ClearAimTarget()
+	aimTargetPart = nil
+end
+
+local function SetAimTarget(targetModel)
+	if targetModel and targetModel.Parent then
+		aimTargetPart = targetModel:FindFirstChild("HumanoidRootPart") or targetModel:FindFirstChildWhichIsA("BasePart")
+	else
+		aimTargetPart = nil
+	end
+end
+
+local function StopAutoFarmState(disableMastery)
 	CONFIG.AutoFarm = false
-	finishingNpc = nil
-	fruitCasting = false
+	if disableMastery then
+		CONFIG.AutoMastery = false
+	end
+	masterySkillsBusy = false
+	ClearAimTarget()
 	currentEnemyName = nil
 	ResetQuest()
 	StopPatrol()
 	StopTeleport()
 end
+
+-- ================= AIM REDIRECT (CHỈ HƯỚNG AIM VÀO NPC, KHÔNG XOAY CẢ NGƯỜI PLAYER) =================
+local function InstallAimRedirectHook()
+	if aimHookInstalled then return end
+	if type(hookmetamethod) ~= "function" or type(getrawmetatable) ~= "function" or type(getnamecallmethod) ~= "function" then
+		return
+	end
+	local safeNewCClosure = (type(newcclosure) == "function") and newcclosure or function(fn) return fn end
+
+	local ok = pcall(function()
+		local mt = getrawmetatable(game)
+		if type(mt) ~= "table" then return end
+		local oldNamecall = rawget(mt, "__namecall")
+		local oldIndex = rawget(mt, "__index")
+		if type(oldNamecall) ~= "function" or type(oldIndex) ~= "function" then return end
+
+		local unlocked = false
+		if type(setreadonly) == "function" then
+			unlocked = pcall(setreadonly, mt, false)
+		end
+
+		local cachedMouse = nil
+		pcall(function() cachedMouse = LocalPlayer:GetMouse() end)
+
+		local hookIdx = safeNewCClosure(function(self, idx)
+			if scriptAlive and aimTargetPart and aimTargetPart.Parent then
+				if cachedMouse and self == cachedMouse then
+					if idx == "Hit" then
+						return aimTargetPart.CFrame
+					elseif idx == "Target" then
+						return aimTargetPart
+					elseif idx == "UnitRay" then
+						local cam = workspace.CurrentCamera
+						local origin = cam and cam.CFrame.Position or aimTargetPart.Position
+						local dir = aimTargetPart.Position - origin
+						if dir.Magnitude > 0.001 then
+							return Ray.new(origin, dir.Unit)
+						end
+					end
+				end
+			end
+			return oldIndex(self, idx)
+		end)
+
+		local hookNamecall = safeNewCClosure(function(self, ...)
+			if scriptAlive and aimTargetPart and aimTargetPart.Parent then
+				local method = getnamecallmethod()
+				if method == "FireServer" or method == "InvokeServer" then
+					local args = { ... }
+					local changed = false
+					local aimPos = aimTargetPart.Position
+					local char = LocalPlayer.Character
+					local root = char and char:FindFirstChild("HumanoidRootPart")
+					local origin = root and root.Position or aimPos
+					local delta = aimPos - origin
+					local lookDir = delta.Magnitude > 0.001 and delta.Unit or Vector3.new(0, 0, -1)
+
+					for i = 1, #args do
+						local arg = args[i]
+						if typeof(arg) == "Vector3" then
+							if math.abs(arg.Magnitude - 1) < 0.08 then
+								args[i] = lookDir
+								changed = true
+							elseif i > 1 then
+								args[i] = aimPos
+								changed = true
+							end
+						elseif typeof(arg) == "CFrame" and i > 1 then
+							args[i] = CFrame.lookAt(aimPos, aimPos + lookDir)
+							changed = true
+						elseif typeof(arg) == "Instance" and arg:IsA("BasePart") and arg.Name ~= "HumanoidRootPart" then
+							args[i] = aimTargetPart
+							changed = true
+						end
+					end
+
+					if changed then
+						return oldNamecall(self, table.unpack(args))
+					end
+				end
+			end
+			return oldNamecall(self, ...)
+		end)
+
+		local okSetIndex = pcall(function() mt.__index = hookIdx end)
+		local okSetCall = pcall(function() mt.__namecall = hookNamecall end)
+
+		if unlocked and type(setreadonly) == "function" then
+			pcall(setreadonly, mt, true)
+		end
+
+		if okSetIndex or okSetCall then
+			aimHookInstalled = true
+		end
+	end)
+
+	if not ok then
+		aimHookInstalled = false
+	end
+end
+
+pcall(InstallAimRedirectHook)
 
 -- ================= REDEEM CODES =================
 local function RedeemCodes()
@@ -666,6 +790,19 @@ local function IsSwordTool(tool)
 	return SWORD_SET[string.lower(tool.Name)] == true
 end
 
+local function IsFruitTool(tool)
+	local tip = string.lower(tool.ToolTip or "")
+	if tip == "devil fruit" or tip == "blox fruit" or tip == "fruit" then return true end
+	local attr = GetWeaponAttrType(tool)
+	return attr == "devil fruit" or attr == "blox fruit" or attr == "fruit"
+end
+
+local function IsGunTool(tool)
+	local tip = string.lower(tool.ToolTip or "")
+	if tip == "gun" or GetWeaponAttrType(tool) == "gun" then return true end
+	return GUN_SET[string.lower(tool.Name)] == true
+end
+
 local function FindMeleeTool()
 	local tools = GetTools()
 	for _, tool in ipairs(tools) do
@@ -705,14 +842,36 @@ local function FindSwordTool()
 	return nil
 end
 
-local function EnsureEquipped(tool, char, hum)
-	if not tool or not char or not hum then return false end
-	if tool.Parent ~= char then
-		pcall(function()
-			hum:EquipTool(tool)
-		end)
+local function FindFruitTool()
+	for _, tool in ipairs(GetTools()) do
+		if IsFruitTool(tool) then return tool end
 	end
-	return tool.Parent == char
+	return nil
+end
+
+local function FindGunTool()
+	local tools = GetTools()
+	for _, tool in ipairs(tools) do
+		if IsGunTool(tool) then return tool end
+	end
+	for _, gunName in ipairs(GUN_NAMES) do
+		local target = string.lower(gunName)
+		for _, tool in ipairs(tools) do
+			if string.find(string.lower(tool.Name), target, 1, true) then
+				return tool
+			end
+		end
+	end
+	return nil
+end
+
+local function EquipSpecificTool(tool)
+	local _, char, hum = GetRoot()
+	if not tool or not char or not hum then return nil end
+	if tool.Parent ~= char then
+		pcall(function() hum:EquipTool(tool) end)
+	end
+	return tool
 end
 
 local function EquipTool()
@@ -723,13 +882,13 @@ local function EquipTool()
 	if CONFIG.WeaponMode == "AutoMelee" then
 		local melee = FindMeleeTool()
 		if melee then
-			EnsureEquipped(melee, char, hum)
+			if melee.Parent == backpack then pcall(function() hum:EquipTool(melee) end) end
 			return melee
 		end
 	elseif CONFIG.WeaponMode == "AutoSword" then
 		local sword = FindSwordTool()
 		if sword then
-			EnsureEquipped(sword, char, hum)
+			if sword.Parent == backpack then pcall(function() hum:EquipTool(sword) end) end
 			return sword
 		end
 	end
@@ -738,7 +897,7 @@ local function EquipTool()
 	for _, container in ipairs({ char, backpack }) do
 		for _, tool in ipairs(container:GetChildren()) do
 			if tool:IsA("Tool") and string.find(string.lower(tool.Name), wanted, 1, true) then
-				EnsureEquipped(tool, char, hum)
+				if container == backpack then pcall(function() hum:EquipTool(tool) end) end
 				return tool
 			end
 		end
@@ -781,122 +940,206 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= FRUIT MASTERY COMBO (MELEE -> FRUIT AT HP%) =================
-local function IsFruitWeapon(tool)
-	if not tool or not tool:IsA("Tool") then return false end
-	local tip = string.lower(tool.ToolTip or "")
-	if tip == "devil fruit" or tip == "blox fruit" or tip == "fruit" then
-		return true
-	end
-	local attr = GetWeaponAttrType(tool)
-	return attr == "devil fruit" or attr == "blox fruit" or attr == "fruit"
-end
-
-local function FindFruitWeapon()
-	for _, tool in ipairs(GetTools()) do
-		if IsFruitWeapon(tool) then
-			return tool
-		end
-	end
-	return nil
-end
-
-local function GetFruitSkillsData(tool)
-	local cached = fruitSetupCache[tool]
+-- ================= MASTERY SKILLS (KEY PRESS + 3S SCAN + AIM ONLY) =================
+local function GetToolSkillConfig(tool)
+	local cached = skillConfigCache[tool]
 	if cached then return cached end
-
 	local setup = tool:FindFirstChild("SkillSetup")
 	if not setup or not setup:IsA("ModuleScript") then return nil end
-
-	local ok, cfg = pcall(require, setup)
-	if not ok or type(cfg) ~= "table" or type(cfg.Skills) ~= "table" then return nil end
-
-	local ordered = {}
-	local seen = {}
-
-	for _, k in ipairs(cfg.SkillOrder or {}) do
-		local up = string.upper(tostring(k))
-		if cfg.Skills[k] and not seen[up] then
-			seen[up] = true
-			table.insert(ordered, k)
-		end
-	end
-
-	for _, k in ipairs(FRUIT_SKILL_KEYS) do
-		if cfg.Skills[k] and not seen[k] then
-			seen[k] = true
-			table.insert(ordered, k)
-		end
-	end
-
-	local data = {
-		Skills = cfg.Skills,
-		Keys = ordered,
-	}
-	fruitSetupCache[tool] = data
-	return data
+	local ok, config = pcall(require, setup)
+	if not ok or type(config) ~= "table" or type(config.Skills) ~= "table" then return nil end
+	skillConfigCache[tool] = config
+	return config
 end
 
-local function IsFruitSkillReady(tool, key, skillInfo, nowClock, nowTick)
-	if type(skillInfo) ~= "table" then return false end
-	local up = string.upper(tostring(key))
-	if CONFIG.FruitSkills and CONFIG.FruitSkills[up] == false then return false end
+local function IsKeySkillUsable(tool, key, data, allowedMap)
+	if type(data) ~= "table" then return false end
+	local upperKey = string.upper(tostring(key))
+	if not KEY_TO_ENUM[upperKey] then return false end
+	if not (allowedMap and allowedMap[upperKey]) then return false end
 
-	local remote = skillInfo.Remote or tool:FindFirstChild("RemoteEvent")
-	if not remote or not remote:IsA("RemoteEvent") then return false end
+	local own = skillNextUse[tool]
+	if own and (own[upperKey] or 0) > os.clock() then return false end
 
-	local toolTimers = fruitSkillNextTime[tool]
-	if toolTimers and (toolTimers[up] or 0) > nowClock then return false end
+	local cd = tool:GetAttribute("Cooldown_" .. key) or tool:GetAttribute("Cooldown_" .. upperKey)
+	if cd and tick() < cd then return false end
 
-	local attrCd = tool:GetAttribute("Cooldown_" .. key) or tool:GetAttribute("Cooldown_" .. up)
-	if attrCd and nowTick < attrCd then return false end
+	local onCdAttr = tool:GetAttribute("OnCooldown_" .. key) or tool:GetAttribute("OnCooldown_" .. upperKey)
+	if onCdAttr == true then return false end
 
 	local mastery = tool:FindFirstChild("Mastery")
-	if mastery and mastery.Value < (skillInfo.RequiredMastery or 0) then return false end
+	if mastery and mastery.Value < (data.RequiredMastery or 0) then return false end
 
 	local energy = LocalPlayer:FindFirstChild("Energy")
-	if energy and energy.Value < (skillInfo.EnergyCost or 0) then return false end
+	if energy and energy.Value < (data.EnergyCost or 0) then return false end
 
 	return true
 end
 
-local function CastSingleFruitSkill(tool, key, skillInfo, root, char, targetRoot)
-	local remote = skillInfo.Remote or tool:FindFirstChild("RemoteEvent")
-	if not remote or not remote:IsA("RemoteEvent") then return end
+local function ScanUsableMasterySkills(tool, allowedMap)
+	local config = GetToolSkillConfig(tool)
+	local usable = {}
+	local seen = {}
 
-	local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
-	local originPos = hand and hand.Position or root.Position
-	local targetPos = targetRoot.Position
-	local delta = targetPos - originPos
-	local lookDir = delta.Magnitude > 0.01 and delta.Unit or root.CFrame.LookVector
-
-	root.CFrame = CFrame.lookAt(root.Position, targetPos)
-	root.AssemblyLinearVelocity = Vector3.zero
-
-	local skillId = skillInfo.Identifier or key
-	local needsAim = skillInfo.SendLook == true or skillInfo.SendMouse == true
-
-	if skillInfo.Holdable then
-		local mode = skillInfo.RemoteMode or "Release"
-		if mode == "Start" or mode == "Both" then
-			pcall(remote.FireServer, remote, skillId, true, needsAim and lookDir or nil, originPos)
+	if config and type(config.Skills) == "table" then
+		for _, key in ipairs(config.SkillOrder or {}) do
+			local u = string.upper(tostring(key))
+			if config.Skills[key] and not seen[u] then
+				seen[u] = true
+				if IsKeySkillUsable(tool, u, config.Skills[key], allowedMap) then
+					table.insert(usable, { Key = u, Data = config.Skills[key] })
+				end
+			end
 		end
-		task.wait(0.1)
-		if skillInfo.UseCancelHold then
-			pcall(remote.FireServer, remote, "CancelHold", needsAim and lookDir or nil)
-		elseif mode == "Release" or mode == "Both" then
-			pcall(remote.FireServer, remote, skillId, false, needsAim and lookDir or nil, originPos)
-		end
-	else
-		pcall(remote.FireServer, remote, skillId, needsAim and lookDir or nil, originPos)
 	end
 
-	local cd = math.max(tonumber(skillInfo.Cooldown) or 1.2, 1.0)
-	local actTime = math.clamp(tonumber(skillInfo.ActionTime) or 0.1, 0.08, 0.3)
+	for _, u in ipairs(MASTERY_SKILL_KEYS) do
+		if not seen[u] then
+			seen[u] = true
+			local skillData = config and config.Skills and config.Skills[u]
+			if skillData == nil or IsKeySkillUsable(tool, u, skillData, allowedMap) then
+				if allowedMap and allowedMap[u] then
+					table.insert(usable, { Key = u, Data = skillData })
+				end
+			end
+		end
+	end
 
-	fruitSkillNextTime[tool] = fruitSkillNextTime[tool] or {}
-	fruitSkillNextTime[tool][string.upper(tostring(key))] = os.clock() + actTime + cd
-	task.wait(actTime)
+	return usable
+end
+
+local function AimAtTargetOnly(targetModel)
+	SetAimTarget(targetModel)
+	local targetRoot = targetModel and (targetModel:FindFirstChild("HumanoidRootPart") or targetModel:FindFirstChildWhichIsA("BasePart"))
+	if not targetRoot then return end
+
+	local aimPos = targetRoot.Position
+	local char = LocalPlayer.Character
+	local mouse = LocalPlayer:GetMouse()
+	if mouse then
+		pcall(function()
+			if char then mouse.TargetFilter = char end
+			mouse.Hit = CFrame.new(aimPos)
+		end)
+	end
+
+	local cam = workspace.CurrentCamera
+	if cam then
+		pcall(function()
+			cam.CFrame = CFrame.lookAt(cam.CFrame.Position, aimPos)
+		end)
+	end
+end
+
+local function PressSkillKey(tool, key, skillData, targetModel)
+	local keyCode = KEY_TO_ENUM[key]
+	if not keyCode then return end
+
+	AimAtTargetOnly(targetModel)
+
+	local sent = false
+	if VirtualInputManager then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(true, keyCode, false, game)
+		end)
+		sent = true
+	end
+
+	local holdTime = 0.08
+	if type(skillData) == "table" and skillData.Holdable then
+		holdTime = math.clamp(tonumber(skillData.MaxHoldTime) or 0.18, 0.08, 0.25)
+	end
+
+	local started = os.clock()
+	while os.clock() - started < holdTime do
+		if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
+		local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
+		if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then break end
+		AimAtTargetOnly(targetModel)
+		task.wait(0.08)
+	end
+
+	if VirtualInputManager and sent then
+		pcall(function()
+			VirtualInputManager:SendKeyEvent(false, keyCode, false, game)
+		end)
+	end
+
+	local cdDuration = 1.4
+	if type(skillData) == "table" then
+		cdDuration = math.max(tonumber(skillData.Cooldown) or 1.4, 1.0)
+	end
+	skillNextUse[tool] = skillNextUse[tool] or {}
+	skillNextUse[tool][key] = os.clock() + cdDuration
+end
+
+local function TriggerMasterySkills(tool, targetModel, allowedMap)
+	if masterySkillsBusy or not tool or not targetModel then return end
+	if os.clock() - lastSkillScan < SKILL_SCAN_INTERVAL then return end
+	lastSkillScan = os.clock()
+
+	local usable = ScanUsableMasterySkills(tool, allowedMap)
+	if #usable == 0 then return end
+
+	masterySkillsBusy = true
+	task.spawn(function()
+		pcall(function()
+			local char = LocalPlayer.Character
+			if char and tool.Parent ~= char then
+				EquipSpecificTool(tool)
+				task.wait(0.06)
+			end
+			for _, item in ipairs(usable) do
+				if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then break end
+				local hum = targetModel:FindFirstChildOfClass("Humanoid")
+				if not targetModel.Parent or not hum or hum.Health <= 0 then break end
+				if tool.Parent == LocalPlayer.Character then
+					PressSkillKey(tool, item.Key, item.Data, targetModel)
+					task.wait(0.12)
+				end
+			end
+		end)
+		ClearAimTarget()
+		masterySkillsBusy = false
+	end)
+end
+
+local function PerformGunAimM1(tool, target)
+	local root, char = GetRoot()
+	local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
+	if not tool or not root or not char or not targetRoot then return end
+	if tool.Parent ~= char then return end
+	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
+	lastM1 = os.clock()
+
+	AimAtTargetOnly(target)
+	local look, handPos, aimPos = (function()
+		local hand = char:FindFirstChild("RightHand") or char:FindFirstChild("Right Arm")
+		local hPos = hand and hand.Position or root.Position
+		local dir = targetRoot.Position - hPos
+		if dir.Magnitude < 0.01 then dir = Vector3.new(0, 0, -1) end
+		return dir.Unit, hPos, targetRoot.Position
+	end)()
+
+	tool.Enabled = false
+	tool.Enabled = true
+	pcall(tool.Activate, tool)
+
+	local remoteEvent = tool:FindFirstChildOfClass("RemoteEvent")
+	if remoteEvent then
+		pcall(remoteEvent.FireServer, remoteEvent, aimPos, targetRoot)
+		pcall(remoteEvent.FireServer, remoteEvent, look, handPos)
+	end
+
+	local remotes = GetAttackRemotesForTool(tool)
+	for _, r in ipairs(remotes) do
+		if r:IsA("RemoteEvent") then
+			pcall(r.FireServer, r, aimPos, targetRoot)
+			pcall(r.FireServer, r, { target })
+		elseif r:IsA("RemoteFunction") then
+			pcall(r.InvokeServer, r, aimPos, targetRoot)
+		end
+	end
 end
 
 -- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
@@ -1008,126 +1251,13 @@ local function Patrol(root, enemyName)
 	patrolTween:Play()
 end
 
-local function RunMeleeThenFruit(root, target, matchPrefix)
-	local _, char, hum = GetRoot()
-	local targetHum = target and target:FindFirstChildOfClass("Humanoid")
-	local targetRoot = target and target:FindFirstChild("HumanoidRootPart")
-	if not root or not char or not hum or not targetHum or not targetRoot or targetHum.MaxHealth <= 0 then
-		return
-	end
-
-	local hoverHeight = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
-	local hoverPos = targetRoot.Position + Vector3.new(0, hoverHeight, 0)
-	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
-	root.AssemblyLinearVelocity = Vector3.zero
-
-	local grouped = BringEnemies(target.Name, targetRoot.Position, matchPrefix)
-	if #grouped == 0 then
-		table.insert(grouped, target)
-	end
-
-	if finishingNpc and (not finishingNpc.Parent or (finishingNpc == target and targetHum.Health <= 0)) then
-		finishingNpc = nil
-	end
-
-	local hpPercent = (targetHum.Health / targetHum.MaxHealth) * 100
-	local threshold = math.clamp(tonumber(CONFIG.FruitHpThreshold) or 20, 1, 95)
-
-	if hpPercent <= threshold then
-		finishingNpc = target
-	elseif finishingNpc ~= target then
-		finishingNpc = nil
-	end
-
-	-- Pha 1: Trên % máu đặt trước -> Dùng Melee đánh thường
-	if finishingNpc ~= target then
-		local meleeTool = FindMeleeTool()
-		if meleeTool then
-			EnsureEquipped(meleeTool, char, hum)
-			PerformNoClickM1(meleeTool, grouped)
-		else
-			local fallbackTool = EquipTool()
-			PerformNoClickM1(fallbackTool, grouped)
-		end
-		return
-	end
-
-	-- Pha 2: Dưới % máu đặt trước -> Chuyển qua Fruit dùng chiêu
-	local fruitTool = FindFruitWeapon()
-	if not fruitTool then
-		NotifyEvery("nofruit_combo", 12, "warn", "Fruit not found in inventory!", 3)
-		local meleeTool = FindMeleeTool() or EquipTool()
-		if meleeTool then EnsureEquipped(meleeTool, char, hum) end
-		PerformNoClickM1(meleeTool, grouped)
-		return
-	end
-
-	if fruitCasting then
-		return
-	end
-
-	local nowClock = os.clock()
-	if nowClock - lastFruitScan < FRUIT_CAST_INTERVAL then
-		return
-	end
-	lastFruitScan = nowClock
-
-	local setupData = GetFruitSkillsData(fruitTool)
-	if not setupData then
-		EnsureEquipped(fruitTool, char, hum)
-		PerformNoClickM1(fruitTool, grouped)
-		return
-	end
-
-	local nowTick = tick()
-	local readySkills = {}
-	for _, key in ipairs(setupData.Keys) do
-		local info = setupData.Skills[key]
-		if IsFruitSkillReady(fruitTool, key, info, nowClock, nowTick) then
-			table.insert(readySkills, { Key = key, Data = info })
-		end
-	end
-
-	if #readySkills == 0 then
-		local meleeTool = FindMeleeTool() or EquipTool()
-		if meleeTool then EnsureEquipped(meleeTool, char, hum) end
-		PerformNoClickM1(meleeTool, grouped)
-		return
-	end
-
-	fruitCasting = true
-	task.spawn(function()
-		pcall(function()
-			local curRoot, curChar, curHum = GetRoot()
-			local tRoot = target and target:FindFirstChild("HumanoidRootPart")
-			local tHum = target and target:FindFirstChildOfClass("Humanoid")
-			if not curRoot or not curChar or not curHum or curHum.Health <= 0 then return end
-			if not target or not target.Parent or not tRoot or not tHum or tHum.Health <= 0 then return end
-
-			EnsureEquipped(fruitTool, curChar, curHum)
-			task.wait(0.05)
-
-			for _, item in ipairs(readySkills) do
-				if not scriptAlive or not CONFIG.AutoFarm then break end
-				if not target.Parent or not tHum.Parent or tHum.Health <= 0 then break end
-				if fruitTool.Parent ~= curChar then break end
-				CastSingleFruitSkill(fruitTool, item.Key, item.Data, curRoot, curChar, tRoot)
-			end
-		end)
-		fruitCasting = false
-	end)
-end
-
-local function EngageTarget(root, target, tool, matchPrefix, allowFruitCombo)
-	if allowFruitCombo and CONFIG.AutoFarm then
-		RunMeleeThenFruit(root, target, matchPrefix)
-		return
-	end
-
+local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
+	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
-	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
+	-- Giữ vị trí hover/đứng của người chơi mà không ép quay cả thân người character vào NPC
+	root.CFrame = CFrame.new(hoverPos)
 	root.AssemblyLinearVelocity = Vector3.zero
 
 	local grouped = BringEnemies(target.Name, targetRoot.Position, matchPrefix)
@@ -1135,6 +1265,44 @@ local function EngageTarget(root, target, tool, matchPrefix, allowFruitCombo)
 		table.insert(grouped, target)
 	end
 
+	-- Kiểm tra điều kiện kết liễu lấy Mastery (Fruit / Gun) khi máu NPC dưới ngưỡng %
+	if allowMasteryFinish and CONFIG.AutoMastery and CONFIG.AutoFarm and targetHum and targetHum.MaxHealth > 0 then
+		local hpPercent = (targetHum.Health / targetHum.MaxHealth) * 100
+		if hpPercent <= CONFIG.MasteryHpPercent then
+			if CONFIG.MasteryType == "Fruit" then
+				local fruitTool = FindFruitTool()
+				if fruitTool then
+					if fruitTool.Parent ~= LocalPlayer.Character then
+						EquipSpecificTool(fruitTool)
+					end
+					AimAtTargetOnly(target)
+					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
+					return
+				else
+					NotifyEvery("nofruit_mast", 12, "warn", "Blox Fruit not found in inventory!", 3)
+				end
+			elseif CONFIG.MasteryType == "Gun" then
+				local gunTool = FindGunTool()
+				if gunTool then
+					if gunTool.Parent ~= LocalPlayer.Character then
+						EquipSpecificTool(gunTool)
+					end
+					AimAtTargetOnly(target)
+					TriggerMasterySkills(gunTool, target, CONFIG.GunSkills)
+					if not masterySkillsBusy then
+						PerformGunAimM1(gunTool, target)
+					end
+					return
+				else
+					NotifyEvery("nogun_mast", 12, "warn", "Gun not found in inventory!", 3)
+				end
+			end
+		end
+	end
+
+	if not masterySkillsBusy then
+		ClearAimTarget()
+	end
 	local activeTool = tool or EquipTool()
 	PerformNoClickM1(activeTool, grouped)
 end
@@ -1145,15 +1313,16 @@ local function FarmLevel(root)
 	if not quest then return end
 	StartQuest(quest)
 	if not CONFIG.AutoFarm then return end
+	local tool = EquipTool()
 
 	local target = FindEnemy(quest.Enemy, root)
 	if not target then
-		finishingNpc = nil
+		ClearAimTarget()
 		Patrol(root, quest.Enemy)
 		return
 	end
 	StopPatrol()
-	EngageTarget(root, target, nil, true, true)
+	EngageTarget(root, target, tool, true, true)
 end
 
 local function FarmBoss(root)
@@ -1178,6 +1347,7 @@ local function FarmBoss(root)
 
 	local target = FindEnemy(CONFIG.SelectedBoss, root)
 	if not target then
+		ClearAimTarget()
 		local spawnPos = GetSpawnPosition(CONFIG.SelectedBoss)
 		if spawnPos then
 			StopPatrol()
@@ -1213,6 +1383,7 @@ local function KillAura(root)
 	end
 
 	if not best then
+		ClearAimTarget()
 		NotifyEvery("killaura_wait", 15, "farm", "Kill Aura: waiting for nearby mobs", 3)
 		return
 	end
@@ -1425,9 +1596,9 @@ end))
 TrackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	if not scriptAlive then return end
 	killAuraOrigin = nil
+	masterySkillsBusy = false
+	ClearAimTarget()
 	startedQuestKey = nil
-	finishingNpc = nil
-	fruitCasting = false
 	StopTeleport()
 	Notify("info", "Character respawned", 2)
 end))
@@ -1471,6 +1642,7 @@ TrackConnection(RunService.Heartbeat:Connect(function()
 	if CONFIG.AutoFarm then
 		FarmLevel(root)
 	else
+		ClearAimTarget()
 		StopPatrol()
 	end
 end))
@@ -1505,13 +1677,14 @@ ScreenGui.Parent = PlayerGui
 local function CleanupScript()
 	scriptAlive = false
 	CONFIG.AutoFarm = false
+	CONFIG.AutoMastery = false
 	CONFIG.AutoBoss = false
 	CONFIG.KillAura = false
 	CONFIG.AutoKenFarm = false
 	CONFIG.AutoChest = false
 	CONFIG.AutoCodes = false
-	finishingNpc = nil
-	fruitCasting = false
+	masterySkillsBusy = false
+	ClearAimTarget()
 	StopPatrol()
 	StopTeleport()
 	for _, conn in ipairs(connections) do
@@ -2051,13 +2224,44 @@ local StatLevel, StatBeli, StatQuest, StatEnemy = statusRows[1], statusRows[2], 
 Section("Auto Farm Level")
 ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
 	if not on then
-		StopAutoFarmState()
+		StopAutoFarmState(true)
 		RefreshAllUI()
-		Notify("warn", "Auto Farm Level stopped", 3)
+		Notify("warn", "Auto Farm Level & Mastery stopped", 3)
 	else
 		ResetQuest()
 	end
 end)
+
+ConfigToggle("Auto Farm Mastery (Fruit / Gun)", "AutoMastery", function(on)
+	if on and not CONFIG.AutoFarm then
+		CONFIG.AutoMastery = false
+		Notify("warn", "Please enable 'Auto Farm Level' first to use Auto Farm Mastery!", 4)
+	end
+end, true)
+
+local MASTERY_MODE_LABELS = {
+	Fruit = "Mastery Target: BLOX FRUIT",
+	Gun = "Mastery Target: GUN (Aim M1 + Skills)",
+}
+local MasteryModeBtn = ActionButton(MASTERY_MODE_LABELS[CONFIG.MasteryType] or MASTERY_MODE_LABELS.Fruit, nil, function()
+	CONFIG.MasteryType = CONFIG.MasteryType == "Fruit" and "Gun" or "Fruit"
+	MasteryModeBtn.Text = MASTERY_MODE_LABELS[CONFIG.MasteryType]
+	Notify("mastery", MasteryModeBtn.Text, 2.5)
+end)
+table.insert(uiRefreshers, function()
+	MasteryModeBtn.Text = MASTERY_MODE_LABELS[CONFIG.MasteryType] or MASTERY_MODE_LABELS.Fruit
+end)
+
+InputRow("Switch to Mastery Below (% HP)", tostring(CONFIG.MasteryHpPercent), "1 - 99", function(box)
+	local n = tonumber(box.Text)
+	if n and n >= 1 and n <= 99 then
+		CONFIG.MasteryHpPercent = math.floor(n)
+		Notify("mastery", "Switch below " .. CONFIG.MasteryHpPercent .. "% NPC HP", 2.5)
+	else
+		Notify("info", "HP percent must be between 1 and 99", 2.5)
+	end
+	box.Text = tostring(CONFIG.MasteryHpPercent)
+end, function() return tostring(CONFIG.MasteryHpPercent) end)
 
 InputRow("NPC Distance (studs)", tostring(CONFIG.HoverHeight), "1 - 20", function(box)
 	local n = tonumber(box.Text)
@@ -2121,25 +2325,6 @@ ModeButton.MouseButton1Click:Connect(function()
 	if manual then RefreshQuestList() end
 	ResetQuest()
 end)
-
-Section("Fruit Mastery Combo (Melee -> Fruit)")
-InputRow("Fruit HP (%)", tostring(CONFIG.FruitHpThreshold), "1 - 95", function(box)
-	local n = tonumber(box.Text)
-	if n and n >= 1 and n <= 95 then
-		CONFIG.FruitHpThreshold = math.floor(n)
-		finishingNpc = nil
-		Notify("farm", "Fruit switch HP: " .. tostring(CONFIG.FruitHpThreshold) .. "%", 2.5)
-	else
-		Notify("info", "Use a value between 1 and 95", 2.5)
-	end
-	box.Text = tostring(CONFIG.FruitHpThreshold)
-end, function() return tostring(CONFIG.FruitHpThreshold) end)
-
-for _, key in ipairs(FRUIT_SKILL_KEYS) do
-	Toggle("Fruit Skill [" .. key .. "]",
-		function() return CONFIG.FruitSkills[key] == true end,
-		function(value) CONFIG.FruitSkills[key] = value end)
-end
 
 Section("Choose Weapon")
 local WEAPON_MODE_LABELS = {
@@ -2415,6 +2600,20 @@ ActionButton("Refresh Island List", nil, RefreshIslandList)
 
 -- ================= TAB 5: SETTING =================
 Page("Setting")
+Section("Fruit Mastery Skills")
+for _, key in ipairs(MASTERY_SKILL_KEYS) do
+	Toggle("Fruit Skill [" .. key .. "]",
+		function() return CONFIG.FruitSkills[key] == true end,
+		function(value) CONFIG.FruitSkills[key] = value end)
+end
+
+Section("Gun Mastery Skills")
+for _, key in ipairs(MASTERY_SKILL_KEYS) do
+	Toggle("Gun Skill [" .. key .. "]",
+		function() return CONFIG.GunSkills[key] == true end,
+		function(value) CONFIG.GunSkills[key] = value end)
+end
+
 Section("Haki Automation")
 ConfigToggle("Auto Use Enchantment", "AutoBuso")
 ConfigToggle("Auto Use Observation", "AutoKen")
