@@ -602,9 +602,6 @@ local function StartQuest(quest)
 end
 
 -- ================= WEAPON SELECTION & NO-CLICK M1 COMBAT =================
-local enemyIgnore = setmetatable({}, { __mode = "k" })
-local lastTarget, lastTargetHp, lastTargetDmgTime = nil, 0, 0
-
 local function GetWeaponAttrType(tool)
 	local wType = tool:GetAttribute("WeaponType") or tool:GetAttribute("Category") or tool:GetAttribute("Type")
 	return type(wType) == "string" and string.lower(wType) or ""
@@ -954,9 +951,8 @@ local function PerformGunAimM1(tool, target)
 end
 
 -- ================= ENEMY FINDING, MAGNET & NO-CLICK M1 =================
-local function IsAliveEnemy(enemy, now)
+local function IsAliveEnemy(enemy)
 	if not enemy or not enemy.Parent then return false end
-	if (enemyIgnore[enemy] or 0) > now then return false end
 	if enemy:FindFirstChildOfClass("ForceField") then return false end
 	local hum = enemy:FindFirstChildOfClass("Humanoid")
 	local part = enemy:FindFirstChild("HumanoidRootPart")
@@ -967,9 +963,8 @@ local function FindEnemy(name, root)
 	local enemies = workspace:FindFirstChild("Enemies")
 	if not enemies then return nil end
 	local best, bestRank, bestDist = nil, math.huge, math.huge
-	local now = os.clock()
 	for _, enemy in ipairs(enemies:GetChildren()) do
-		if IsAliveEnemy(enemy, now) and string.find(enemy.Name, name, 1, true) then
+		if IsAliveEnemy(enemy) and string.find(enemy.Name, name, 1, true) then
 			local part = enemy.HumanoidRootPart
 			local rank = enemy.Name == name and 1 or 2
 			local dist = (root.Position - part.Position).Magnitude
@@ -986,9 +981,8 @@ local function BringEnemies(enemyName, anchorPos, matchPrefix)
 	local grouped = {}
 	if not folder or CONFIG.BringRadius <= 0 then return grouped end
 
-	local now = os.clock()
 	for _, enemy in ipairs(folder:GetChildren()) do
-		if IsAliveEnemy(enemy, now) then
+		if IsAliveEnemy(enemy) then
 			local matched = matchPrefix and string.find(enemy.Name, enemyName, 1, true) or (enemy.Name == enemyName)
 			if matched then
 				local eRoot = enemy.HumanoidRootPart
@@ -1063,24 +1057,6 @@ end
 
 local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
-	local now = os.clock()
-
-	if target ~= lastTarget then
-		lastTarget = target
-		lastTargetHp = targetHum and targetHum.Health or 0
-		lastTargetDmgTime = now
-	elseif targetHum then
-		if targetHum.Health < lastTargetHp then
-			lastTargetHp = targetHum.Health
-			lastTargetDmgTime = now
-		elseif (now - lastTargetDmgTime) >= 5 then
-			enemyIgnore[target] = now + 10
-			lastTarget = nil
-			NotifyEvery("skipmob", 20, "farm", "NPC took no damage, switching target", 2)
-			return
-		end
-	end
-
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
@@ -1135,7 +1111,6 @@ local function FarmLevel(root)
 
 	local target = FindEnemy(quest.Enemy, root)
 	if not target then
-		lastTarget = nil
 		Patrol(root, quest.Enemy)
 		return
 	end
@@ -1165,7 +1140,6 @@ local function FarmBoss(root)
 
 	local target = FindEnemy(CONFIG.SelectedBoss, root)
 	if not target then
-		lastTarget = nil
 		local spawnPos = GetSpawnPosition(CONFIG.SelectedBoss)
 		if spawnPos then
 			StopPatrol()
@@ -1187,10 +1161,9 @@ local function KillAura(root)
 	local enemies = workspace:FindFirstChild("Enemies")
 	if not enemies then return end
 
-	local now = os.clock()
 	local best, bestDist = nil, math.huge
 	for _, enemy in ipairs(enemies:GetChildren()) do
-		if IsAliveEnemy(enemy, now) then
+		if IsAliveEnemy(enemy) then
 			local part = enemy.HumanoidRootPart
 			if (part.Position - killAuraOrigin).Magnitude <= CONFIG.KillAuraRange then
 				local dist = (root.Position - part.Position).Magnitude
@@ -1202,7 +1175,6 @@ local function KillAura(root)
 	end
 
 	if not best then
-		lastTarget = nil
 		NotifyEvery("killaura_wait", 15, "farm", "Kill Aura: waiting for nearby mobs", 3)
 		return
 	end
@@ -1316,12 +1288,11 @@ end
 local function FindKenTarget(root)
 	local enemies = workspace:FindFirstChild("Enemies")
 	if not enemies then return nil end
-	local now = os.clock()
 	local bestHaki, bestHakiDist = nil, math.huge
 	local bestAny, bestAnyDist = nil, math.huge
 
 	for _, enemy in ipairs(enemies:GetChildren()) do
-		if IsAliveEnemy(enemy, now) then
+		if IsAliveEnemy(enemy) then
 			local dist = (root.Position - enemy.HumanoidRootPart.Position).Magnitude
 			if HasHakiEnhancement(enemy) then
 				if dist < bestHakiDist then bestHaki, bestHakiDist = enemy, dist end
@@ -1413,7 +1384,6 @@ LocalPlayer.Idled:Connect(function()
 end)
 
 LocalPlayer.CharacterAdded:Connect(function()
-	lastTarget = nil
 	killAuraOrigin = nil
 	masterySkillsBusy = false
 	StopTeleport()
@@ -2029,7 +1999,6 @@ ConfigToggle("Auto Farm Level", "AutoFarm", function(on)
 	end
 end)
 
--- Chức năng Auto Farm Mastery đi kèm Auto Farm Level
 ConfigToggle("Auto Farm Mastery (Fruit / Gun)", "AutoMastery", function(on)
 	if on and not CONFIG.AutoFarm then
 		CONFIG.AutoMastery = false
@@ -2200,12 +2169,11 @@ local function RefreshBossList()
 		if child:IsA("TextButton") then child:Destroy() end
 	end
 	local enemiesFolder = workspace:FindFirstChild("Enemies")
-	local now = os.clock()
 	for i, boss in ipairs(GetBossList()) do
 		local alive = false
 		if enemiesFolder then
 			for _, enemy in ipairs(enemiesFolder:GetChildren()) do
-				if IsAliveEnemy(enemy, now) and string.find(enemy.Name, boss.Enemy, 1, true) then
+				if IsAliveEnemy(enemy) and string.find(enemy.Name, boss.Enemy, 1, true) then
 					alive = true
 					break
 				end
