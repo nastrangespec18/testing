@@ -187,8 +187,12 @@ local currentQuestName, currentEnemyName = nil, nil
 local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
 local lastMasteryCheck = 0
 local lastSkillFiredAt = 0
-local MASTERY_CHECK_INTERVAL = 2.0
-local SKILL_PACING_GAP = 1.5
+
+-- TỐI ƯU FPS: Tăng khoảng nghỉ (cooldown + padding) theo lời khuyên của bạn bạn
+local MASTERY_CHECK_INTERVAL = 1.8 -- Không spam check quá dày
+local SKILL_PACING_GAP = 1.2       -- Khoảng nghỉ tối thiểu giữa các chiêu là 1.2s
+local COOLDOWN_PADDING = 1.0       -- Cộng thêm 1 giây vào cooldown skill gốc để tránh spam
+
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
 local killAuraOrigin = nil
@@ -894,7 +898,8 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.12, 0.1, 0.25)
+	-- TỐI ƯU: Thêm action time tối thiểu, tránh FireServer dồn dập
+	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.15, 0.12, 0.3)
 	if data.Holdable then
 		local mode = data.RemoteMode or "Release"
 		if mode == "Start" or mode == "Both" then
@@ -902,7 +907,7 @@ local function FireMasterySkill(tool, key, data, targetModel)
 				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
 			end)
 		end
-		task.wait(0.06)
+		task.wait(0.1) -- Tránh spam start/release quá sát nhau làm nghẽn thread
 		if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive then
 			pcall(function()
 				if data.UseCancelHold then
@@ -918,9 +923,12 @@ local function FireMasterySkill(tool, key, data, targetModel)
 		end)
 	end
 
+	-- SỬA LỖI: Áp dụng Cooldown thực tế + Cooldown Padding (1.0s) theo lời khuyên của bạn bạn
 	local upperKey = string.upper(tostring(key))
 	skillNextUse[tool] = skillNextUse[tool] or {}
-	skillNextUse[tool][upperKey] = os.clock() + math.max(tonumber(data.Cooldown) or 1.5, 1.5)
+	local baseCD = tonumber(data.Cooldown) or 3.5
+	skillNextUse[tool][upperKey] = os.clock() + baseCD + COOLDOWN_PADDING
+
 	lastSkillFiredAt = os.clock()
 	task.wait(actionTime)
 end
@@ -929,6 +937,8 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	if masterySkillsBusy or not tool or not targetModel then return end
 	if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 	local now = os.clock()
+
+	-- TỐI ƯU FPS: Rate-limit chặt chẽ, không cho check liên tục
 	if now - lastMasteryCheck < MASTERY_CHECK_INTERVAL then return end
 	if now - lastSkillFiredAt < SKILL_PACING_GAP then return end
 	lastMasteryCheck = now
@@ -940,19 +950,26 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 
 	local keyToFire = ready[1]
 	masterySkillsBusy = true
+
 	task.spawn(function()
 		pcall(function()
 			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
 			local hum = targetModel and targetModel:FindFirstChildOfClass("Humanoid")
 			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then return end
+			
+			-- Kiểm tra Tool hiện tại, tránh EquipTool liên tục gây tụt FPS
 			if tool.Parent ~= LocalPlayer.Character then
 				EquipSpecificTool(tool)
-				task.wait(0.05)
+				task.wait(0.12) -- Đợi tool hoàn toàn sẵn sàng
 			end
+			
 			if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive and tool.Parent == LocalPlayer.Character then
 				FireMasterySkill(tool, keyToFire, config.Skills[keyToFire], targetModel)
 			end
 		end)
+		
+		-- Sau khi dùng skill, nghỉ thêm một nhịp ngắn trước khi giải phóng trạng thái bận
+		task.wait(0.15)
 		masterySkillsBusy = false
 	end)
 end
