@@ -198,7 +198,7 @@ local Main, OpenButton, ScreenGui, NotifyGui = nil, nil, nil, nil
 local scriptAlive = true
 local connections = {}
 
--- Fruit combo state
+-- Fruit mastery combo state
 local FRUIT_CAST_INTERVAL = 0.45
 local lastFruitScan = 0
 local fruitCasting = false
@@ -781,7 +781,7 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= FRUIT SKILL COMBO (MELEE -> FRUIT AT HP%) =================
+-- ================= FRUIT MASTERY COMBO (MELEE -> FRUIT AT HP%) =================
 local function IsFruitWeapon(tool)
 	if not tool or not tool:IsA("Tool") then return false end
 	local tip = string.lower(tool.ToolTip or "")
@@ -1039,7 +1039,7 @@ local function RunMeleeThenFruit(root, target, matchPrefix)
 		finishingNpc = nil
 	end
 
-	-- PHA 1: Trên % máu đặt trước -> Dùng Melee đánh thường
+	-- Pha 1: Trên % máu đặt trước -> Dùng Melee đánh thường
 	if finishingNpc ~= target then
 		local meleeTool = FindMeleeTool()
 		if meleeTool then
@@ -1052,7 +1052,7 @@ local function RunMeleeThenFruit(root, target, matchPrefix)
 		return
 	end
 
-	-- PHA 2: Dưới % máu đặt trước -> Chuyển qua Fruit dùng chiêu
+	-- Pha 2: Dưới % máu đặt trước -> Chuyển qua Fruit dùng chiêu
 	local fruitTool = FindFruitWeapon()
 	if not fruitTool then
 		NotifyEvery("nofruit_combo", 12, "warn", "Fruit not found in inventory!", 3)
@@ -2122,7 +2122,7 @@ ModeButton.MouseButton1Click:Connect(function()
 	ResetQuest()
 end)
 
-Section("Fruit Finish Combo (Melee -> Fruit)")
+Section("Fruit Mastery Combo (Melee -> Fruit)")
 InputRow("Fruit HP (%)", tostring(CONFIG.FruitHpThreshold), "1 - 95", function(box)
 	local n = tonumber(box.Text)
 	if n and n >= 1 and n <= 95 then
@@ -2493,4 +2493,3 @@ task.spawn(function()
 end)
 
 Notify("info", loadedFromDisk and "Loaded saved settings!" or "NA CHEAT Hub loaded!", 4)
-```[cite: 14]
