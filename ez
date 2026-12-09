@@ -1076,7 +1076,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 		elseif (now - lastTargetDmgTime) >= 5 then
 			enemyIgnore[target] = now + 10
 			lastTarget = nil
-			NotifyEvery("skipmob", 5, "farm", "NPC took no damage, switching target", 2)
+			NotifyEvery("skipmob", 20, "farm", "NPC took no damage, switching target", 2)
 			return
 		end
 	end
