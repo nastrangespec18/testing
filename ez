@@ -59,7 +59,6 @@ local DEFAULT_CONFIG = {
 	WeaponMode = "AutoMelee", -- "AutoMelee" | "AutoSword" | "Custom"
 	SelectedWeapon = "Combat",
 	HoverHeight = 10,
-	BringRadius = 40,
 	UpdateDelay = 0.08,
 	M1Cooldown = 0.14,
 	PatrolSpeed = 0.5,
@@ -188,11 +187,10 @@ local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
 local lastMasteryCheck = 0
 local lastSkillFiredAt = 0
 
--- TỐI ƯU FPS & FIX TARGET CŨ
-local MASTERY_CHECK_INTERVAL = 1.5
-local SKILL_PACING_GAP = 1.1
+local MASTERY_CHECK_INTERVAL = 1.8
+local SKILL_PACING_GAP = 1.2
 local COOLDOWN_PADDING = 1.0
-local deadTargets = setmetatable({}, { __mode = "k" }) -- Đánh dấu NPC đã chết để không bao giờ kéo/bắn nhầm vào xác cũ
+local deadTargets = setmetatable({}, { __mode = "k" })
 
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
@@ -652,7 +650,7 @@ local function StartQuest(quest)
 	end)
 end
 
--- ================= WEAPON SELECTION & NO-CLICK M1 COMBAT =================
+-- ================= WEAPON SELECTION & COMBAT =================
 local function GetWeaponAttrType(tool)
 	local wType = tool:GetAttribute("WeaponType") or tool:GetAttribute("Category") or tool:GetAttribute("Type")
 	return type(wType) == "string" and string.lower(wType) or ""
@@ -820,7 +818,7 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= ENEMY FINDING (LỌC SẠCH XÁC CHẾT) =================
+-- ================= ENEMY FINDING =================
 local function IsAliveEnemy(enemy)
 	if not enemy or not enemy.Parent or deadTargets[enemy] then return false end
 	if enemy:FindFirstChildOfClass("ForceField") then return false end
@@ -851,7 +849,7 @@ local function FindEnemy(name, root)
 	return best
 end
 
--- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE & ACCURATE AIM) =================
+-- ================= MASTERY SKILLS & GUN AIM M1 =================
 local function GetToolSkillConfig(tool)
 	local cached = skillConfigCache[tool]
 	if cached then return cached end
@@ -924,7 +922,6 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	local root, char = GetRoot()
 	if not remote or not root then return end
 
-	-- SỬA LỖI BẮN VÀO XÁC CŨ: Kiểm tra mục tiêu ngay tại khoảnh khắc bóp cò. Nếu đã chết thì tìm ngay mục tiêu mới đang sống!
 	local activeTarget = targetModel
 	if not IsAliveEnemy(activeTarget) then
 		activeTarget = FindEnemy(currentEnemyName, root) or FindEnemy(nil, root)
@@ -934,7 +931,6 @@ local function FireMasterySkill(tool, key, data, targetModel)
 	local targetRoot = activeTarget:FindFirstChild("HumanoidRootPart")
 	if not targetRoot then return end
 
-	-- Xoay thẳng nhân vật về phía mục tiêu sống mới nhất và cập nhật lại vị trí đứng trên đầu nó
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local freshHoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
 	root.CFrame = CFrame.lookAt(freshHoverPos, targetRoot.Position)
@@ -954,7 +950,6 @@ local function FireMasterySkill(tool, key, data, targetModel)
 		end
 		task.wait(0.1)
 		if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive then
-			-- Cập nhật lại hướng nhắm lần nữa nếu hold skill
 			if IsAliveEnemy(activeTarget) and activeTarget:FindFirstChild("HumanoidRootPart") then
 				look, handPos, aimPos = GetAimVector(root, char, activeTarget.HumanoidRootPart)
 			end
@@ -1001,17 +996,14 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 	task.spawn(function()
 		pcall(function()
 			if not CONFIG.AutoMastery or not CONFIG.AutoFarm or not scriptAlive then return end
-			
 			if tool.Parent ~= LocalPlayer.Character then
 				EquipSpecificTool(tool)
 				task.wait(0.1)
 			end
-			
 			if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive and tool.Parent == LocalPlayer.Character then
 				FireMasterySkill(tool, keyToFire, config.Skills[keyToFire], targetModel)
 			end
 		end)
-		
 		task.wait(0.15)
 		masterySkillsBusy = false
 	end)
@@ -1063,30 +1055,7 @@ local function PerformGunAimM1(tool, target)
 	end
 end
 
--- ================= MAGNET & NO-CLICK M1 =================
-local function BringEnemies(enemyName, anchorPos, matchPrefix)
-	local folder = workspace:FindFirstChild("Enemies")
-	local grouped = {}
-	if not folder or CONFIG.BringRadius <= 0 then return grouped end
-
-	for _, enemy in ipairs(folder:GetChildren()) do
-		if IsAliveEnemy(enemy) then
-			local matched = matchPrefix and string.find(enemy.Name, enemyName, 1, true) or (enemy.Name == enemyName)
-			if matched then
-				local eRoot = enemy.HumanoidRootPart
-				if (eRoot.Position - anchorPos).Magnitude <= CONFIG.BringRadius then
-					eRoot.CFrame = CFrame.new(anchorPos)
-					eRoot.AssemblyLinearVelocity = Vector3.zero
-					eRoot.CanCollide = false
-					table.insert(grouped, enemy)
-				end
-			end
-		end
-	end
-	return grouped
-end
-
-local function PerformNoClickM1(tool, groupedEnemies)
+local function PerformNoClickM1(tool, target)
 	local char = LocalPlayer.Character
 	if not tool or not char or tool.Parent ~= char then return end
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
@@ -1099,24 +1068,18 @@ local function PerformNoClickM1(tool, groupedEnemies)
 	local remotes = GetAttackRemotesForTool(tool)
 	for _, r in ipairs(remotes) do
 		if r:IsA("RemoteEvent") then
-			pcall(r.FireServer, r, groupedEnemies)
+			pcall(r.FireServer, r, { target })
 			pcall(r.FireServer, r, tool)
 		elseif r:IsA("RemoteFunction") then
-			pcall(r.InvokeServer, r, groupedEnemies)
+			pcall(r.InvokeServer, r, { target })
 		end
 	end
 
 	local handle = tool:FindFirstChild("Handle")
-	if handle and type(firetouchinterest) == "function" then
-		for _, enemy in ipairs(groupedEnemies) do
-			if IsAliveEnemy(enemy) then
-				local eRoot = enemy:FindFirstChild("HumanoidRootPart")
-				if eRoot then
-					pcall(firetouchinterest, handle, eRoot, 0)
-					pcall(firetouchinterest, handle, eRoot, 1)
-				end
-			end
-		end
+	local eRoot = target and target:FindFirstChild("HumanoidRootPart")
+	if handle and eRoot and type(firetouchinterest) == "function" then
+		pcall(firetouchinterest, handle, eRoot, 0)
+		pcall(firetouchinterest, handle, eRoot, 1)
 	end
 end
 
@@ -1149,28 +1112,20 @@ local function Patrol(root, enemyName)
 	patrolTween:Play()
 end
 
-local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
+local function EngageTarget(root, target, tool, _, allowMasteryFinish)
 	if not CONFIG.AutoFarm and not CONFIG.AutoBoss and not CONFIG.KillAura then return end
-	-- Bỏ qua ngay nếu target vừa chết trong frame này
 	if not IsAliveEnemy(target) then return end
 
 	local targetHum = target:FindFirstChildOfClass("Humanoid")
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
-	
-	-- Cố định tọa độ mục tiêu hiện tại để tránh dùng nhầm xác cũ
+
 	local currentTargetPos = targetRoot.Position
 	local hoverPos = currentTargetPos + Vector3.new(0, distStuds, 0)
 	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	-- Gom các quái sống xung quanh về đúng vị trí của mục tiêu MỚI này
-	local grouped = BringEnemies(target.Name, currentTargetPos, matchPrefix)
-	if #grouped == 0 then
-		table.insert(grouped, target)
-	end
-
-	-- Kiểm tra điều kiện kết liễu lấy Mastery (Fruit / Gun) khi máu NPC dưới ngưỡng %
+	-- Kết liễu lấy Mastery khi máu NPC dưới ngưỡng %
 	if allowMasteryFinish and CONFIG.AutoMastery and CONFIG.AutoFarm and targetHum and targetHum.MaxHealth > 0 then
 		local hpPercent = (targetHum.Health / targetHum.MaxHealth) * 100
 		if hpPercent <= CONFIG.MasteryHpPercent then
@@ -1184,6 +1139,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 						root.CFrame = CFrame.lookAt(hoverPos, currentTargetPos)
 					end
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
+					-- Devil Fruit không có đánh thường: luôn return, không gọi M1
 					return
 				else
 					NotifyEvery("nofruit_mast", 12, "warn", "Blox Fruit not found in inventory!", 3)
@@ -1209,7 +1165,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 
 	if masterySkillsBusy then return end
 	local activeTool = tool or EquipTool()
-	PerformNoClickM1(activeTool, grouped)
+	PerformNoClickM1(activeTool, target)
 end
 
 local function FarmLevel(root)
@@ -2144,7 +2100,7 @@ ConfigToggle("Auto Farm Mastery (Fruit / Gun)", "AutoMastery", function(on)
 end, true)
 
 local MASTERY_MODE_LABELS = {
-	Fruit = "Mastery Target: BLOX FRUIT",
+	Fruit = "Mastery Target: BLOX FRUIT (Skills Only)",
 	Gun = "Mastery Target: GUN (Aim M1 + Skills)",
 }
 local MasteryModeBtn = ActionButton(MASTERY_MODE_LABELS[CONFIG.MasteryType] or MASTERY_MODE_LABELS.Fruit, nil, function()
