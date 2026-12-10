@@ -976,7 +976,7 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then return end
 			if tool.Parent ~= LocalPlayer.Character then
 				EquipSpecificTool(tool)
-				task.wait(0.05)
+				task.wait(0.25)
 			end
 			if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive and tool.Parent == LocalPlayer.Character then
 				FireMasterySkill(tool, keyToFire, config.Skills[keyToFire], targetModel)
