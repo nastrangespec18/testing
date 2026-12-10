@@ -188,9 +188,9 @@ local lastQuestTry, lastM1, lastUpdate = 0, 0, 0
 local lastMasteryCheck = 0
 local lastSkillFiredAt = 0
 local lastMasteryEquipAt = 0
-local MASTERY_CHECK_INTERVAL = 0.25
-local SKILL_PACING_GAP = 1.5
-local EQUIP_DEBOUNCE = 0.35
+local MASTERY_CHECK_INTERVAL = 0.5
+local SKILL_PACING_GAP = 1.6
+local EQUIP_DEBOUNCE = 0.4
 local patrolAngle, patrolTween, teleTween = 0, nil, nil
 local lastStats, lastBuso, lastKen, kenPausedUntil = 0, 0, 0, 0
 local killAuraOrigin = nil
@@ -370,6 +370,13 @@ local function GetTools()
 		end
 	end
 	return tools
+end
+
+local function IsToolOwned(tool)
+	if not tool or not tool.Parent then return false end
+	local char = LocalPlayer.Character
+	local backpack = LocalPlayer:FindFirstChild("Backpack")
+	return tool.Parent == char or (backpack ~= nil and tool.Parent == backpack)
 end
 
 local function StopPatrol()
@@ -681,13 +688,6 @@ local function IsGunTool(tool)
 	return GUN_SET[string.lower(tool.Name)] == true
 end
 
-local function IsToolOwned(tool)
-	if not tool or not tool.Parent then return false end
-	local char = LocalPlayer.Character
-	local backpack = LocalPlayer:FindFirstChild("Backpack")
-	return tool.Parent == char or (backpack ~= nil and tool.Parent == backpack)
-end
-
 local function FindMeleeTool()
 	local tools = GetTools()
 	for _, tool in ipairs(tools) do
@@ -842,7 +842,7 @@ local function GetAttackRemotesForTool(tool)
 	return found
 end
 
--- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE) =================
+-- ================= MASTERY SKILLS & GUN AIM M1 (FPS-SAFE, NO FRUIT M1) =================
 local function GetToolSkillConfig(tool)
 	if not tool then return nil end
 	local cached = skillConfigCache[tool]
@@ -853,13 +853,6 @@ local function GetToolSkillConfig(tool)
 	if not ok or type(config) ~= "table" or type(config.Skills) ~= "table" then return nil end
 	skillConfigCache[tool] = config
 	return config
-end
-
-local function PreloadMasteryTools()
-	local fruit = FindFruitTool()
-	if fruit then GetToolSkillConfig(fruit) end
-	local gun = FindGunTool()
-	if gun then GetToolSkillConfig(gun) end
 end
 
 local function GetSkillRemote(tool, data)
@@ -926,11 +919,11 @@ local function FireMasterySkill(tool, key, data, targetModel)
 
 	local id = data.Identifier or key
 	local sendLook = data.SendLook == true or data.SendMouse == true
-	local look, handPos, aimPos = GetAimVector(root, char, targetRoot)
-	root.CFrame = CFrame.lookAt(root.Position, aimPos)
+	local look, handPos = GetAimVector(root, char, targetRoot)
 	root.AssemblyLinearVelocity = Vector3.zero
 
-	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.12, 0.1, 0.25)
+	local holdWait = math.clamp(tonumber(data.HoldDuration) or 0.04, 0.02, 0.12)
+	local actionTime = math.clamp(tonumber(data.ActionTime) or 0.1, 0.08, 0.2)
 	if data.Holdable then
 		local mode = data.RemoteMode or "Release"
 		if mode == "Start" or mode == "Both" then
@@ -938,7 +931,7 @@ local function FireMasterySkill(tool, key, data, targetModel)
 				if sendLook then remote:FireServer(id, true, look, handPos) else remote:FireServer(id, true, nil, handPos) end
 			end)
 		end
-		task.wait(0.06)
+		task.wait(holdWait)
 		if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive then
 			pcall(function()
 				if data.UseCancelHold then
@@ -983,7 +976,7 @@ local function TriggerMasterySkills(tool, targetModel, allowedMap)
 			if not targetModel or not targetModel.Parent or not hum or hum.Health <= 0 then return end
 			if tool.Parent ~= LocalPlayer.Character then
 				EquipSpecificTool(tool)
-				task.wait(0.1)
+				task.wait(0.05)
 			end
 			if CONFIG.AutoMastery and CONFIG.AutoFarm and scriptAlive and tool.Parent == LocalPlayer.Character then
 				FireMasterySkill(tool, keyToFire, config.Skills[keyToFire], targetModel)
@@ -1089,6 +1082,7 @@ end
 local function PerformNoClickM1(tool, groupedEnemies)
 	local char = LocalPlayer.Character
 	if not tool or not char or tool.Parent ~= char then return end
+	if IsFruitTool(tool) then return end -- Fruit không có M1
 	if os.clock() - lastM1 < CONFIG.M1Cooldown then return end
 	lastM1 = os.clock()
 
@@ -1153,10 +1147,7 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 	local targetRoot = target.HumanoidRootPart
 	local distStuds = math.clamp(tonumber(CONFIG.HoverHeight) or 10, 1, 20)
 	local hoverPos = targetRoot.Position + Vector3.new(0, distStuds, 0)
-
-	if not masterySkillsBusy then
-		root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
-	end
+	root.CFrame = CFrame.new(hoverPos) * CFrame.Angles(-math.pi / 2, 0, 0)
 	root.AssemblyLinearVelocity = Vector3.zero
 
 	local grouped = BringEnemies(target.Name, targetRoot.Position, matchPrefix)
@@ -1171,19 +1162,17 @@ local function EngageTarget(root, target, tool, matchPrefix, allowMasteryFinish)
 			if CONFIG.MasteryType == "Fruit" then
 				local fruitTool = FindFruitTool()
 				if fruitTool then
-					GetToolSkillConfig(fruitTool)
 					if fruitTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(fruitTool)
 					end
 					TriggerMasterySkills(fruitTool, target, CONFIG.FruitSkills)
-					return
+					return -- Fruit chỉ dùng kỹ năng, không gọi M1
 				else
 					NotifyEvery("nofruit_mast", 12, "warn", "Blox Fruit not found in inventory!", 3)
 				end
 			elseif CONFIG.MasteryType == "Gun" then
 				local gunTool = FindGunTool()
 				if gunTool then
-					GetToolSkillConfig(gunTool)
 					if gunTool.Parent ~= LocalPlayer.Character then
 						EquipSpecificTool(gunTool)
 					end
@@ -1497,9 +1486,6 @@ TrackConnection(LocalPlayer.CharacterAdded:Connect(function()
 	startedQuestKey = nil
 	cachedFruitTool, cachedGunTool = nil, nil
 	StopTeleport()
-	task.delay(0.5, function()
-		if scriptAlive then PreloadMasteryTools() end
-	end)
 	Notify("info", "Character respawned", 2)
 end))
 
@@ -2136,8 +2122,6 @@ ConfigToggle("Auto Farm Mastery (Fruit / Gun)", "AutoMastery", function(on)
 	if on and not CONFIG.AutoFarm then
 		CONFIG.AutoMastery = false
 		Notify("warn", "Please enable 'Auto Farm Level' first to use Auto Farm Mastery!", 4)
-	elseif on then
-		PreloadMasteryTools()
 	end
 end, true)
 
@@ -2148,7 +2132,6 @@ local MASTERY_MODE_LABELS = {
 local MasteryModeBtn = ActionButton(MASTERY_MODE_LABELS[CONFIG.MasteryType] or MASTERY_MODE_LABELS.Fruit, nil, function()
 	CONFIG.MasteryType = CONFIG.MasteryType == "Fruit" and "Gun" or "Fruit"
 	MasteryModeBtn.Text = MASTERY_MODE_LABELS[CONFIG.MasteryType]
-	if CONFIG.AutoMastery then PreloadMasteryTools() end
 	Notify("mastery", MasteryModeBtn.Text, 2.5)
 end)
 table.insert(uiRefreshers, function()
@@ -2549,7 +2532,6 @@ SelectPage("Autofarm")
 RefreshWeaponList()
 RefreshBossList()
 RefreshIslandList()
-PreloadMasteryTools()
 
 local wasOpenDragged = MakeDraggable(OpenButton, OpenButton)
 MakeDraggable(Header, Main)
